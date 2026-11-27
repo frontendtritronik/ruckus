@@ -174,7 +174,7 @@ export async function createPullRequest(provider: string, host: string, repoTarg
     let url = '';
     let body: any = {
         title: 'chore: setup Renovate automation pipeline',
-        description: 'Automated PR by fe-toolkit to configure Jenkins and Renovate.'
+        description: 'Automated PR by ruckus to configure Jenkins and Renovate.'
     };
 
     if (provider === 'github') {

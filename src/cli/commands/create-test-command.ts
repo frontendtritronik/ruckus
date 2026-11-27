@@ -35,7 +35,7 @@ export function parseCreateTestArgs(args: string[]): CreateTestOptions | { error
   if (!componentPath || componentPath.startsWith('--')) {
     return {
       error:
-        'Component path is required.\nUsage: fe-toolkit create test <component-path> [--mode <basic|intermediate|advanced>] [--type <unit|integration>] [--output <path>] [--dry-run] [--force]',
+        'Component path is required.\nUsage: ruckus create test <component-path> [--mode <basic|intermediate|advanced>] [--type <unit|integration>] [--output <path>] [--dry-run] [--force]',
     };
   }
 

@@ -9,11 +9,11 @@ export function runCreateCommand(args: string[]): void {
     const name = args[1];
 
     if (type !== 'feature') {
-        handleError('Invalid creation type. Currently only supports: fe-toolkit create feature <feature-name>');
+        handleError('Invalid creation type. Currently only supports: ruckus create feature <feature-name>');
     }
 
     if (!name) {
-        handleError('Feature name is required. Example: fe-toolkit create feature user-management');
+        handleError('Feature name is required. Example: ruckus create feature user-management');
     }
 
     const config = loadConfig();

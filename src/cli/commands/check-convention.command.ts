@@ -12,28 +12,28 @@ export function runConventionCheckCommand(args: string[]): void {
 
     if (subCommand !== 'convention') {
         if (isJson) {
-            console.error(JSON.stringify({ error: 'Invalid check command. Currently only supports: fe-toolkit check convention' }));
+            console.error(JSON.stringify({ error: 'Invalid check command. Currently only supports: ruckus check convention' }));
             process.exit(1);
         } else {
-            handleError('Invalid check command. Currently only supports: fe-toolkit check convention');
+            handleError('Invalid check command. Currently only supports: ruckus check convention');
         }
     }
 
     if (!isJson) {
-        console.log('\nfe-toolkit check convention - Scanning codebase...\n');
+        console.log('\nruckus check convention - Scanning codebase...\n');
     }
     
     const cwd = process.cwd();
     let rulesConfig = { ...DEFAULT_RULES };
 
-    const configPath = path.join(cwd, 'fe-toolkit.json');
+    const configPath = path.join(cwd, 'ruckus.json');
     if (fs.existsSync(configPath)) {
         try {
             const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
             if (config.rules) rulesConfig = { ...rulesConfig, ...config.rules };
         } catch {
             if (!isJson) {
-                logger.warning('Failed to parse fe-toolkit.json rules. Using default strict rules.');
+                logger.warning('Failed to parse ruckus.json rules. Using default strict rules.');
             }
         }
     }

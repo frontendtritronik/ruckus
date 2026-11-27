@@ -36,7 +36,7 @@ function main() {
 
     // Handle --version
     if (command === '--version' || command === '-v') {
-        console.log(`fe-toolkit v${getVersion()}`);
+        console.log(`ruckus v${getVersion()}`);
         process.exit(0);
     }
 
@@ -67,8 +67,8 @@ function main() {
 
             console.error(
                 'Invalid creation target. Supported targets:\n' +
-                '  fe-toolkit create feature <feature-name>\n' +
-                '  fe-toolkit create test <component-path> [options]'
+                '  ruckus create feature <feature-name>\n' +
+                '  ruckus create test <component-path> [options]'
             );
             process.exit(1);
         case 'inspect':
@@ -84,7 +84,7 @@ function main() {
             }
 
             console.error(
-                'Invalid inspect target. Usage: fe-toolkit inspect component <component-path> [--mode <basic|intermediate|advanced>] [--out <file-path>]'
+                'Invalid inspect target. Usage: ruckus inspect component <component-path> [--mode <basic|intermediate|advanced>] [--out <file-path>]'
             );
             process.exit(1);       
         case 'renovate':
@@ -97,7 +97,7 @@ function main() {
             runConventionCheckCommand(args.slice(1));
             break;
         default:
-            handleError(`Unknown command '${command}'. Run 'fe-toolkit --help' for available commands.`);
+            handleError(`Unknown command '${command}'. Run 'ruckus --help' for available commands.`);
     }
 }
 

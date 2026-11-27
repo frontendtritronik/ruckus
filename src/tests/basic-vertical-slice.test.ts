@@ -6,7 +6,7 @@ import { runCreateTest } from '../cli/commands/create-test-command.js';
 
 describe('Basic Mode Vertical Slice', () => {
   it('generates runnable Vitest scenarios for a valid presentational Hero component', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fe-toolkit-basic-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ruckus-basic-'));
     const componentPath = path.join(tmpDir, 'hero.tsx');
 
     fs.writeFileSync(
@@ -50,7 +50,7 @@ describe('Basic Mode Vertical Slice', () => {
   });
 
   it('safely rejects stateful components in Basic mode', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fe-toolkit-reject-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ruckus-reject-'));
     const counterPath = path.join(tmpDir, 'counter.tsx');
 
     fs.writeFileSync(

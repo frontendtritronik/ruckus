@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { logger } from '../logger';
 
-export interface FeToolkitConfig {
+export interface RuckusConfig {
     // naming: string;
     // featuresDirectory: string;
     includeTests: boolean;
@@ -10,15 +10,15 @@ export interface FeToolkitConfig {
     renovateRepoUrl?: string;
 }
 
-const defaultConfig: FeToolkitConfig = {
+const defaultConfig: RuckusConfig = {
     // naming: 'kebab-case',
     // featuresDirectory: 'src/features',
     includeTests: true
 };
 
-export function loadConfig(): FeToolkitConfig {
-    const configPath = path.join(process.cwd(), 'fe-toolkit.json');
-    // const configPath = path.join(__dirname, '../../../fe-toolkit.json');
+export function loadConfig(): RuckusConfig {
+    const configPath = path.join(process.cwd(), 'ruckus.json');
+    // const configPath = path.join(__dirname, '../../../ruckus.json');
 
     if (!fs.existsSync(configPath)) {
         return { ...defaultConfig };
@@ -36,7 +36,7 @@ export function loadConfig(): FeToolkitConfig {
             //     if (typeof userConfig.naming === 'string') {
             //         validatedConfig.naming = userConfig.naming;
             //     } else {
-            //         logger.warning(`Invalid type for 'naming' in fe-toolkit.json. Expected string. Using default: '${defaultConfig.naming}'`);
+            //         logger.warning(`Invalid type for 'naming' in ruckus.json. Expected string. Using default: '${defaultConfig.naming}'`);
             //     }
             // }
 
@@ -45,7 +45,7 @@ export function loadConfig(): FeToolkitConfig {
             //     if (typeof userConfig.featuresDirectory === 'string') {
             //         validatedConfig.featuresDirectory = userConfig.featuresDirectory;
             //     } else {
-            //         logger.warning(`Invalid type for 'featuresDirectory' in fe-toolkit.json. Expected string. Using default: '${defaultConfig.featuresDirectory}'`);
+            //         logger.warning(`Invalid type for 'featuresDirectory' in ruckus.json. Expected string. Using default: '${defaultConfig.featuresDirectory}'`);
             //     }
             // }
 
@@ -54,7 +54,7 @@ export function loadConfig(): FeToolkitConfig {
                 if (typeof userConfig.includeTests === 'boolean') {
                     validatedConfig.includeTests = userConfig.includeTests;
                 } else {
-                    logger.warning(`Invalid type for 'includeTests' in fe-toolkit.json. Expected boolean. Using default: ${defaultConfig.includeTests}`);
+                    logger.warning(`Invalid type for 'includeTests' in ruckus.json. Expected boolean. Using default: ${defaultConfig.includeTests}`);
                 }
             }
 
@@ -71,14 +71,14 @@ export function loadConfig(): FeToolkitConfig {
 
     } catch (error) {
         if (error instanceof SyntaxError) {
-            throw new Error(`Invalid JSON format in fe-toolkit.json. Please check your syntax.\nDetails: ${error.message}`);
+            throw new Error(`Invalid JSON format in ruckus.json. Please check your syntax.\nDetails: ${error.message}`);
         }
-        throw new Error(`Failed to read fe-toolkit.json: ${error}`);
+        throw new Error(`Failed to read ruckus.json: ${error}`);
     }
 }
 
-export function updateConfig(newValues: Partial<FeToolkitConfig>): void {
-    const configPath = path.join(process.cwd(), 'fe-toolkit.json');
+export function updateConfig(newValues: Partial<RuckusConfig>): void {
+    const configPath = path.join(process.cwd(), 'ruckus.json');
     const currentConfig = loadConfig();
     const updatedConfig = { ...currentConfig, ...newValues };
     fs.writeFileSync(configPath, JSON.stringify(updatedConfig, null, 2));

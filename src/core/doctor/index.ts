@@ -86,7 +86,7 @@ export function checkProjectConfig(cwd: string, stats: DoctorStats) {
                 const lockfileNames = foundLockfiles.map(l => l.file).join(', ');
                 logger.warning(`MULTIPLE LOCKFILES DETECTED: ${lockfileNames}. Ignore if intended.`);
                 stats.warnings++;
-                console.log(`   [i] fe-toolkit is using ${detectedLockfile} as the reference for current checks.`);
+                console.log(`   [i] ruckus is using ${detectedLockfile} as the reference for current checks.`);
             }
         }
     } else {
@@ -267,9 +267,9 @@ export function checkProjectStructure(cwd: string, config: any | null, stats: Do
         console.log('   [i] Dedicated testing folder not found.');
     }
 
-    // Validate based on fe-toolkit configuration (if available)
+    // Validate based on ruckus configuration (if available)
     // if (config) {
-    //     console.log('   --- fe-toolkit rules ---');
+    //     console.log('   --- ruckus rules ---');
         
     //     // Check features directory
     //     const featuresDir = config.featuresDirectory || 'src/features';
@@ -277,10 +277,10 @@ export function checkProjectStructure(cwd: string, config: any | null, stats: Do
     //         console.log(`   [✓] Features folder (${featuresDir}) according to configuration is available.`);
     //         stats.passed++;
     //     } else {
-    //         console.log(`   [i] Features folder (${featuresDir}) does not exist yet. (Use 'fe-toolkit create' to generate it).`);
+    //         console.log(`   [i] Features folder (${featuresDir}) does not exist yet. (Use 'ruckus create' to generate it).`);
     //     }
 
-    //     // Check custom required directories if set in fe-toolkit.json
+    //     // Check custom required directories if set in ruckus.json
     //     if (Array.isArray(config.requiredDirectories)) {
     //         config.requiredDirectories.forEach((dir: string) => {
     //             if (fs.existsSync(path.join(cwd, dir))) {

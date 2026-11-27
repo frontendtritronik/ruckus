@@ -7,21 +7,21 @@ import { checkProjectConfig, checkDependencyHealth, checkTypeScriptHealth, check
 // --- Main Command Entry ---
 
 export function runDoctorCommand(): void {
-    console.log('\nfe-toolkit doctor - Checking project health...\n');
+    console.log('\nruckus doctor - Checking project health...\n');
     
     const cwd = process.cwd();
     const stats: DoctorStats = { passed: 0, warnings: 0, failures: 0 };
 
-    // Try reading fe-toolkit.json safely
-    let toolkitConfig = null;
-    const configPath = path.join(cwd, 'fe-toolkit.json');
+    // Try reading ruckus.json safely
+    let ruckusConfig = null;
+    const configPath = path.join(cwd, 'ruckus.json');
     if (fs.existsSync(configPath)) {
         try {
-            toolkitConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-            console.log('   [✓] fe-toolkit.json configuration loaded.\n');
+            ruckusConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+            console.log('   [✓] ruckus.json configuration loaded.\n');
             stats.passed++;
         } catch (e) {
-            logger.warning('   [!] fe-toolkit.json found, but JSON format is invalid.\n');
+            logger.warning('   [!] ruckus.json found, but JSON format is invalid.\n');
             stats.failures++;
         }
     }
@@ -43,7 +43,7 @@ export function runDoctorCommand(): void {
         checkTypeScriptHealth(cwd, stats);
 
         // 5. Project Structure 
-        checkProjectStructure(cwd, toolkitConfig, stats);
+        checkProjectStructure(cwd, ruckusConfig, stats);
 
         // 6. Renovate Setup
         checkRenovateSetup(cwd, stats);

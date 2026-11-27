@@ -1,9 +1,9 @@
 {
-  "name": "fe-toolkit",
+  "name": "ruckus",
   "version": "1.0.0",
   "main": "dist/cli/index.js",
   "bin": {
-    "fe-toolkit": "./dist/cli/index.js"
+    "ruckus": "./dist/cli/index.js"
   },
   "publishConfig": {
     "access": "public"

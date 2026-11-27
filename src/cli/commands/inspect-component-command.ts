@@ -58,7 +58,7 @@ export function parseInspectComponentArgs(
     return {
       error:
         'Component path is required.\n' +
-        'Usage: fe-toolkit inspect component <component-path> [--mode <basic|intermediate|advanced>] [--out <file-path>]',
+        'Usage: ruckus inspect component <component-path> [--mode <basic|intermediate|advanced>] [--out <file-path>]',
     };
   }
 

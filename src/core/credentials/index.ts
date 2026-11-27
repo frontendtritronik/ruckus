@@ -3,11 +3,11 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 
-const CREDENTIALS_DIR = path.join(os.homedir(), '.fe-toolkit');
+const CREDENTIALS_DIR = path.join(os.homedir(), '.ruckus');
 const CREDENTIALS_FILE = path.join(CREDENTIALS_DIR, 'credentials.enc');
 
 const ALGORITHM = 'aes-256-gcm';
-const APP_SALT = 'fe-toolkit-secure-salt-v1';
+const APP_SALT = 'ruckus-secure-salt-v1';
 
 function getMachineKey(): Buffer {
     // Combine OS specifics to create a unique string for this specific user/machine
@@ -99,7 +99,7 @@ export async function validateToken(provider: string, token: string, host: strin
         if (provider === 'github') {
             url = 'https://api.github.com/user';
             headers['Accept'] = 'application/vnd.github.v3+json';
-            headers['User-Agent'] = 'fe-toolkit-cli';
+            headers['User-Agent'] = 'ruckus-cli';
         } else if (provider === 'gitea') {
             // Gunakan host dari repo URL untuk Gitea API
             url = `https://${host}/api/v1/user`; 

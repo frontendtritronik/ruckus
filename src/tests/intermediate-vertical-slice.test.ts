@@ -11,7 +11,7 @@ import {
 const tempDirs: string[] = [];
 
 function createTempWorkspace(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fe-toolkit-intermediate-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ruckus-intermediate-'));
   tempDirs.push(dir);
 
   fs.writeFileSync(

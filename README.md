@@ -1,4 +1,4 @@
-# FE Toolkit CLI
+# Ruckus CLI
 
 A simple Command Line Interface (CLI) built with Node.js and TypeScript.
 
@@ -9,62 +9,66 @@ A simple Command Line Interface (CLI) built with Node.js and TypeScript.
 ## Setup & Installation
 1. Install package:
    ```bash
-   npm install --save-dev git+https://github.com/VansonK/fe-toolkit.git#main
+   npm install --save-dev git+https://github.com/frontendtritronik/ruckus.git#main
    ```
 2. Update package:
    ```bash
-   npm update fe-toolkit
+   npm update ruckus
    ```
    If npm caches aggressively, you can force a fresh install:
    ```bash
-   install --save-dev git+https://github.com/yourcompany/fe-toolkit.git#main --force
+   npm install --save-dev git+https://github.com/frontendtritronik/ruckus.git#main --force
    ```
 
 *Note: The CLI will automatically compile itself upon installation via the `prepare` script.*
 
 ## Usage
-Because the toolkit is installed locally to your project, you cannot run `fe-toolkit` directly in your terminal. You must use `npx` or add it to your project's npm scripts.
+Because Ruckus is installed locally to your project, you cannot run `ruckus` directly in your terminal. You must use `npx` or add it to your project's npm scripts.
 
 **Method 1: Using npx**
 ```bash
-npx fe-toolkit <command>
+npx ruckus <command>
 ```
 
 **Method 2: npm Scripts**
 Add a shortcut to your frontend project's `package.json`:
 ```json
 "scripts": {
-  "fe": "fe-toolkit"
+  "ruckus": "ruckus"
 }
 ```
-Now you can run commands like: `npm run fe info`
+Now you can run commands like: `npm run ruckus info`
 
 
 ## List of Commands
 
 ### General
-- `fe-toolkit help`, `--help`, `-h` : Show help menu
-- `fe-toolkit --version`, `-v` : Show toolkit version
-- `fe-toolkit info` : Show system and environment info
-- `fe-toolkit config` : Show current project configuration
+- `ruckus help`, `--help`, `-h` : Show help menu
+- `ruckus --version`, `-v` : Show CLI version
+- `ruckus info` : Show system and environment info
+- `ruckus config` : Show current project configuration
 
 ### Generators
-- `fe-toolkit create feature {feature_name}` : Scaffold a new feature directory
+- `ruckus create feature {feature_name}` : Scaffold a new feature directory
+- `ruckus create test <component-path>` : Generate Vitest component tests
+
+### Component Inspection
+- `ruckus inspect component <component-path>` : Inspect a TSX component and output its analyzed model
 
 ### Renovate Tools for Dependency Management
-- `fe-toolkit renovate init` : Initialize Renovate configuration for the project
-- `fe-toolkit renovate check` : Setup renovate to target repo or check for dependency updates
-- `fe-toolkit renovate automate` : Push Jenkinsfile to target repo for automation
-- `fe-toolkit renovate info` : Display Renovate-specific configuration info
+- `ruckus renovate init` : Initialize Renovate configuration for the project
+- `ruckus renovate check` : Setup renovate to target repo or check for dependency updates
+- `ruckus renovate automate` : Push Jenkinsfile to target repo for automation
+- `ruckus renovate info` : Display Renovate-specific configuration info
 
 ### Code Health & Standards
-- `fe-toolkit doctor` : Run a health check on the current project setup
-- `fe-toolkit check convention` : Validate project architecture and naming conventions based on rules
+- `ruckus doctor` : Run a health check on the current project setup
+- `ruckus check convention` : Validate project architecture and naming conventions based on rules
   - `--json` : Output convention check results in JSON format
 
 
 ## Project Configuration
-You can customize the CLI behavior for your specific project by creating a \`fe-toolkit.json\` file in the root directory of your project. If this file is missing, the CLI will safely fall back to its default values. You can also generate the config file by running `fe-toolkit renovate init`.
+You can customize the CLI behavior for your specific project by creating a \`ruckus.json\` file in the root directory of your project. If this file is missing, the CLI will safely fall back to its default values. You can also generate the config file by running `ruckus renovate init`.
 ### Default Values:
 ```json
 {
@@ -75,7 +79,7 @@ You can customize the CLI behavior for your specific project by creating a \`fe-
 ```
 Supported naming strategies: kebab-case, camelCase, PascalCase, snake_case.
 
-To configure rules' in `fe-toolkit check convention`, add this block in \`fe-toolkit.json\` file:
+To configure rules' in `ruckus check convention`, add this block in \`ruckus.json\` file:
 ```json
 "rules": {
     "folder-naming-kebab-case": "error",
@@ -114,7 +118,7 @@ Each rule can be configured to: *error*, *warning*, or *off*
 ## Feature Generator
 Scaffolds a new feature directory with a predefined structure.
 
-**Input Rule**: The <feature-name> argument in the terminal must be written in kebab-case (e.g., user-management). The CLI will automatically convert this name to your preferred casing based on your `fe-toolkit.json` settings.
+**Input Rule**: The <feature-name> argument in the terminal must be written in kebab-case (e.g., user-management). The CLI will automatically convert this name to your preferred casing based on your `ruckus.json` settings.
 
 **Safety Rule**: The generator is non-destructive. If a file or folder already exists, the CLI will abort and will not overwrite your existing code.
 
@@ -156,10 +160,10 @@ To set up continuous dependency updates using the `renovate automate` command, f
 
 *Note: The default trigger is everyday at 23:59 PM. Modify Jenkinsfile to change trigger.*
 
-## Contributing to the Toolkit
+## Contributing to Ruckus
 
-If you are developing the toolkit locally:
+If you are developing Ruckus locally:
 1. Clone the repository and run `npm install`.
 2. Run `npm run build` to compile TypeScript and copy JSON assets.
-3. Test locally by running `npm link` in the toolkit folder, and run the toolkit in a test project. 
+3. Test locally by running `npm link` in the project folder, and run `ruckus` in a test project. 
 *(Remember to unlink and clear `node_modules` before testing the Git installation process again).*

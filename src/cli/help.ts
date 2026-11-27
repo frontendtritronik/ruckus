@@ -1,6 +1,6 @@
 export function showHelp(): void {
     console.log(`
-Usage: fe-toolkit [command] [options]
+Usage: ruckus [command] [options]
 
 Commands:
   info                          Show system and project information

@@ -4,7 +4,7 @@ import { logger } from '../../core/logger';
 export function runInfoCommand(): void {
     const info = getProjectInfo();
 
-    console.log('Frontend Engineering Toolkit\n');
+    console.log('Ruckus - Frontend Engineering Toolkit\n');
     console.log(`Node         : ${info.nodeVersion}`);
     console.log(`Platform     : ${info.platform}`);
     console.log(`Directory    : ${info.currentDir}`);

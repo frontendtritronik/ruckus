@@ -22,7 +22,7 @@ export async function runRenovateCommand(args: string[]): Promise<void> {
     } else if (subCommand === 'info') {
         handleInfo();
     } else {
-        handleError("Unknown renovate command. Try 'fe-toolkit renovate init' or 'fe-toolkit renovate check'");
+        handleError("Unknown renovate command. Try 'ruckus renovate init' or 'ruckus renovate check'");
     }
 }
 
@@ -176,7 +176,7 @@ async function handleInit(args: string[]) {
         schedule = schedulePrompt.value;
     }
 
-    // Save repo context to fe-toolkit.json for the check command
+    // Save repo context to ruckus.json for the check command
     updateConfig({ renovateProvider: provider, renovateRepoUrl: repoUrl } as any);
 
     const isGenerated = generateRenovateConfig({ 
@@ -212,7 +212,7 @@ function handleCheck() {
     const repoUrl = config.renovateRepoUrl;
 
     if (!provider || !repoUrl) {
-        handleError("Renovate is not initialized. Run 'fe-toolkit renovate init' first.");
+        handleError("Renovate is not initialized. Run 'ruckus renovate init' first.");
     }
 
     const token = getSecureToken(provider);
@@ -284,7 +284,7 @@ export async function handleJenkins(): Promise<void> {
     const provider = config.renovateProvider?.toLowerCase();
     const repoUrl = config.renovateRepoUrl;
 
-    if (!provider || !repoUrl) handleError("Renovate is not initialized. Run 'fe-toolkit renovate init' first.");
+    if (!provider || !repoUrl) handleError("Renovate is not initialized. Run 'ruckus renovate init' first.");
     const token = getSecureToken(provider);
     if (!token) handleError(`Local credential for ${provider} is missing. Please re-run init or configure it.`);
 
@@ -333,7 +333,7 @@ export async function handleJenkins(): Promise<void> {
 }
 
 export function handleInfo(): void {
-    console.log('\nfe-toolkit renovate info - Reading Renovate configuration...\n');
+    console.log('\nruckus renovate info - Reading Renovate configuration...\n');
     
     const cwd = process.cwd();
     
@@ -361,7 +361,7 @@ export function handleInfo(): void {
 
     if (!foundConfigPath) {
         logger.warning('No Renovate configuration found in this project.');
-        console.log('   [i] Recommendation: Create a renovate.json file to manage dependency updates or run fe-toolkit renovate init.');
+        console.log('   [i] Recommendation: Create a renovate.json file to manage dependency updates or run ruckus renovate init.');
         return;
     }
 
