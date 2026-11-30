@@ -13,3 +13,4 @@ build/
 npm-debug.log*
 
 renovate.json
+ruckus.json
