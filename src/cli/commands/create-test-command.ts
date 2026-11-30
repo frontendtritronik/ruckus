@@ -10,9 +10,11 @@ import { resolveComponentImportPath } from '../../renderer/import-path.js';
 import { renderVitestFile } from '../../renderer/vitest-renderer.js';
 import { planBasicScenarios } from '../../scenarios/basic-scenarios.js';
 import { planIntermediateScenarios } from '../../scenarios/intermediate-scenario.js';
+import { planAdvancedScenarios } from '../../scenarios/advanced-scenarios.js';
 import { validateGeneratedTestSource } from '../../validation/generated-source-validation.js';
 import { resolveOutputTestPath } from '../../writer/output-path.js';
 import { safeWriteTestFile } from '../../writer/safe-write.js';
+import { analyzeAdvancedComponent } from '../../analyzer/advanced-analyzer.js';
 
 export interface CreateTestOptions {
   componentPath: string;
@@ -35,7 +37,7 @@ export function parseCreateTestArgs(args: string[]): CreateTestOptions | { error
   if (!componentPath || componentPath.startsWith('--')) {
     return {
       error:
-        'Component path is required.\nUsage: ruckus create test <component-path> [--mode <basic|intermediate|advanced>] [--type <unit|integration>] [--output <path>] [--dry-run] [--force]',
+        'Component path is required.\nUsage: fe-toolkit create test <component-path> [--mode <basic|intermediate|advanced>] [--type <unit|integration>] [--output <path>] [--dry-run] [--force]',
     };
   }
 
@@ -100,13 +102,6 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
     };
   }
 
-  if (mode === 'advanced') {
-    return {
-      exitCode: 1,
-      output: 'Mode "advanced" is not yet implemented. Use --mode basic or --mode intermediate.',
-    };
-  }
-
   if (!profile.allowedTestTypes.includes(type)) {
     return {
       exitCode: 1,
@@ -123,17 +118,21 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
   }
 
   const componentModel =
-    mode === 'intermediate'
-      ? analyzeIntermediateComponent(parsed.sourceFile)
-      : analyzeBasicComponent(parsed.sourceFile);
+    mode === 'advanced'
+      ? analyzeAdvancedComponent(parsed.sourceFile)
+      : mode === 'intermediate'
+        ? analyzeIntermediateComponent(parsed.sourceFile)
+        : analyzeBasicComponent(parsed.sourceFile);
 
   const outputPath = resolveOutputTestPath(parsed.resolvedPath, options.output);
   const importPath = resolveComponentImportPath(outputPath, parsed.resolvedPath);
 
   const plan =
-    mode === 'intermediate'
-      ? planIntermediateScenarios(componentModel, importPath)
-      : planBasicScenarios(componentModel, importPath);
+    mode === 'advanced'
+      ? planAdvancedScenarios(componentModel, importPath, type)
+      : mode === 'intermediate'
+        ? planIntermediateScenarios(componentModel, importPath)
+        : planBasicScenarios(componentModel, importPath);
 
   if (!plan.testFileModel) {
     const modeLabel = mode === 'intermediate' ? 'Intermediate' : 'Basic';

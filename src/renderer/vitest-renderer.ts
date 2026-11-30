@@ -41,6 +41,23 @@ export function renderVitestFile(model: TestFileModel): string {
   lines.push('');
   lines.push(`describe(${singleQuote(model.componentName)}, () => {`);
 
+  if (model.wrappers && model.wrappers.length > 0) {
+    lines.push('  function renderWithProviders(ui: React.ReactElement) {');
+    const hasQuery = model.wrappers.some((w) => w.kind === 'query-client');
+    const hasRouter = model.wrappers.some((w) => w.kind === 'memory-router');
+    if (hasQuery) {
+      lines.push(
+        '    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });'
+      );
+    }
+    let wrapped = '{ui}';
+    if (hasRouter) wrapped = `<MemoryRouter>${wrapped}</MemoryRouter>`;
+    if (hasQuery) wrapped = `<QueryClientProvider client={queryClient}>${wrapped}</QueryClientProvider>`;
+    lines.push(`    return render(${wrapped});`);
+    lines.push('  }');
+    lines.push('');
+  }
+
   // 4. Shared setup block
   if (model.setup.length > 0) {
     lines.push('  beforeEach(() => {');
@@ -52,8 +69,9 @@ export function renderVitestFile(model: TestFileModel): string {
   }
 
   // 5. Render each test scenario
+  const hasWrappers = Boolean(model.wrappers && model.wrappers.length > 0);
   model.scenarios.forEach((scenario, index) => {
-    lines.push(...renderScenario(model.componentName, scenario));
+    lines.push(...renderScenario(model.componentName, scenario, hasWrappers));
     if (index < model.scenarios.length - 1) {
       lines.push('');
     }
@@ -138,7 +156,7 @@ function renderModuleMock(mock: ModuleMockModel): string[] {
   const lines: string[] = [`vi.mock(${singleQuote(mock.modulePath)}, () => ({`];
   for (const exp of mock.namedExports) {
     const fnInit = exp.defaultReturnExpression
-      ? `vi.fn(() => ${exp.defaultReturnExpression})`
+      ? `vi.fn(() => (${exp.defaultReturnExpression}))`
       : 'vi.fn()';
     lines.push(`  ${exp.name}: ${fnInit},`);
   }
@@ -146,24 +164,28 @@ function renderModuleMock(mock: ModuleMockModel): string[] {
   return lines;
 }
 
-function renderScenario(componentName: string, scenario: TestScenarioModel): string[] {
-  const isAsync =
+function renderScenario(
+  componentName: string,
+  scenario: TestScenarioModel,
+  useProviderWrapper = false
+): string[] {
+    const isAsync =
     scenario.actions.length > 0 ||
     scenario.assertions.some((a) => a.kind === 'async-visible-text');
 
   const asyncPrefix = isAsync ? 'async ' : '';
   const lines: string[] = [`  it(${singleQuote(scenario.title)}, ${asyncPrefix}() => {`];
 
+  // Arrange: local spies / setup statements
+  for (const setupItem of scenario.arrangement) {
+    lines.push(`    ${setupItem.statement}`);
+  }
+
   // Arrange: per-test mock overrides
   if (scenario.mockOverrides && scenario.mockOverrides.length > 0) {
     for (const override of scenario.mockOverrides) {
       lines.push(`    ${renderMockOverride(override)}`);
     }
-  }
-
-  // Arrange: local spies / setup statements
-  for (const setupItem of scenario.arrangement) {
-    lines.push(`    ${setupItem.statement}`);
   }
 
   // Ensure any prop marked isMockFn has a named spy variable in scope
@@ -188,7 +210,8 @@ function renderScenario(componentName: string, scenario: TestScenarioModel): str
     .map((prop) => `${prop.name}={${prop.isMockFn ? prop.name : prop.expression}}`)
     .join(' ');
   const jsxTag = jsxProps.length > 0 ? `<${componentName} ${jsxProps} />` : `<${componentName} />`;
-  lines.push(`    render(${jsxTag});`);
+  const renderFn = useProviderWrapper ? 'renderWithProviders' : 'render';
+  lines.push(`    ${renderFn}(${jsxTag});`);
 
   // Act: user interactions
   if (scenario.actions.length > 0) {
@@ -218,6 +241,8 @@ function renderMockOverride(override: MockBehaviorOverride): string {
       return `vi.mocked(${override.exportName}).mockResolvedValue(${override.valueExpression ?? 'undefined'});`;
     case 'reject':
       return `vi.mocked(${override.exportName}).mockRejectedValue(${override.valueExpression ?? 'new Error("Request failed")'});`;
+    case 'return':
+      return `vi.mocked(${override.exportName}).mockReturnValue(${override.valueExpression ?? 'undefined'});`;
   }
 }
 
@@ -259,6 +284,8 @@ function renderAssertion(assertion: AssertionModel): string {
   switch (assertion.kind) {
     case 'visible-text':
       return `expect(screen.getByText(${target})).toBeInTheDocument();`;
+    case 'visible-heading':
+      return `expect(screen.getByRole('heading', { name: ${target} })).toBeInTheDocument();`;
     case 'absent-text':
       return `expect(screen.queryByText(${target})).not.toBeInTheDocument();`;
     case 'async-visible-text':

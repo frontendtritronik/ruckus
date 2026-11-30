@@ -27,6 +27,7 @@ export interface UserActionModel {
 export interface AssertionModel {
   kind:
     | 'visible-text'
+    | 'visible-heading'
     | 'absent-text'
     | 'async-visible-text'
     | 'called'
@@ -57,6 +58,7 @@ export interface TestFileModel {
   scenarios: TestScenarioModel[];
   diagnostics: Diagnostic[];
   moduleMocks: ModuleMockModel[];
+  wrappers?: TestWrapperModel[];
 }
 
 export interface ModuleMockModel {
@@ -70,6 +72,11 @@ export interface ModuleMockModel {
 
 export interface MockBehaviorOverride {
   exportName: string;
-  behavior: 'pending' | 'resolve' | 'reject';
+  behavior: 'pending' | 'resolve' | 'reject' | 'return';
   valueExpression?: string;
+}
+
+export interface TestWrapperModel {
+  kind: 'query-client' | 'memory-router';
+  initialEntries?: string[];
 }
