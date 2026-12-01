@@ -2,8 +2,8 @@
   "naming": "kebab-case",
   "featuresDirectory": "src/features",
   "includeTests": true,
-  "renovateProvider": "github",
-  "renovateRepoUrl": "https://github.com/13522049/RenovatePlayground.git",
+  "renovateProvider": "gitlab",
+  "renovateRepoUrl": "https://gitlab.com/group7842746/toolkit-testin",
   "rules": {
     "folder-naming-kebab-case": "error",
     "folder-naming-pascal-case": "off",
@@ -34,5 +34,10 @@
     "variable-function-kebab-case": "off",
     "variable-function-snake-case": "off",
     "constant-enum-upper-snake-case": "warning"
+  },
+  "renovate": {
+    "autoPr": true,
+    "autoMerge": false,
+    "cron": "0 12 * * *"
   }
 }

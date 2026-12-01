@@ -1,156 +1,97 @@
-import * as fs from 'fs';
-import * as path from 'path';
-import { handleError } from '../errors';
+import { RenovateSettings, loadConfig } from '../config';
+import { logger } from '../logger';
+import { DEFAULT_CRON } from './cron';
 
-export interface RenovateConfigOptions {
-    autoPr: boolean;
-    autoMerge: boolean;
-    schedule?: string | null;
+export const RENOVATE_TIMEZONE = 'Asia/Jakarta';
+
+// Always resolve the newest Renovate: 'npx renovate' alone reuses whatever version was cached first,
+// and Renovate versions that predate the baseBranches -> baseBranchPatterns rename ignore the base branch.
+export const RENOVATE_PACKAGE = 'renovate@latest';
+
+// Current Renovate uses RegExp.escape, which only exists in Node.js 24 and newer
+export const RENOVATE_MIN_NODE_MAJOR = 24;
+
+/** Returns an error message when the Node.js running ruckus (and so npx/Renovate) is too old, otherwise null. */
+export function nodeVersionError(nodeVersion: string = process.versions.node): string | null {
+    const major = Number(nodeVersion.split('.')[0]);
+    if (Number.isNaN(major) || major >= RENOVATE_MIN_NODE_MAJOR) return null;
+
+    return `Renovate needs Node.js ${RENOVATE_MIN_NODE_MAJOR} or newer (it uses RegExp.escape), but this machine runs Node.js v${nodeVersion}. ` +
+        `Install Node.js ${RENOVATE_MIN_NODE_MAJOR} (for example 'nvm install ${RENOVATE_MIN_NODE_MAJOR}' and 'nvm use ${RENOVATE_MIN_NODE_MAJOR}', or download it from nodejs.org) and run the command again.`;
 }
 
-export function generateRenovateConfig(options: RenovateConfigOptions): boolean {
-    const configPath = path.join(process.cwd(), 'renovate.json');
-    
-    const config: any = {
-        "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-        "extends": [
-            "config:base"
-        ],
-        "timezone": "Asia/Jakarta",
-        "prCreation": options.autoPr ? "immediate" : "not-pending",
-        "automerge": options.autoMerge,
-        "dependencyDashboard": true
+export const DEFAULT_RENOVATE_SETTINGS: RenovateSettings = {
+    autoPr: true,
+    autoMerge: false,
+    cron: DEFAULT_CRON
+};
+
+/**
+ * Reads the settings saved by 'ruckus renovate init' from ruckus.json.
+ * Falls back to defaults (with a warning) so 'check' and 'automate' always agree.
+ */
+export function loadRenovateSettings(): RenovateSettings {
+    const { renovate } = loadConfig();
+    if (renovate) return renovate;
+
+    logger.warning(
+        "No Renovate settings found in ruckus.json. Using defaults (PRs created immediately, automerge off, " +
+        `cron '${DEFAULT_CRON}'). Run 'ruckus renovate init' to customize them.`
+    );
+    return { ...DEFAULT_RENOVATE_SETTINGS };
+}
+
+/**
+ * The Renovate configuration that is handed to Renovate as global config (RENOVATE_CONFIG).
+ * Nothing is committed to the target repository.
+ *
+ * There is intentionally no 'schedule': 'check' is an on-demand run, and for 'automate'
+ * the Jenkins cron trigger decides when Renovate runs.
+ */
+export function buildRenovateConfig(settings: RenovateSettings): Record<string, unknown> {
+    return {
+        extends: ['config:base'],
+        timezone: RENOVATE_TIMEZONE,
+        prCreation: settings.autoPr ? 'immediate' : 'not-pending',
+        automerge: settings.autoMerge,
+        dependencyDashboard: true
+    };
+}
+
+export interface RenovateEnvOptions {
+    provider: string;
+    host: string;
+    baseBranch: string;
+    settings: RenovateSettings;
+}
+
+/**
+ * Environment variables (without the token) that make Renovate run without onboarding,
+ * against a single base branch, using only the settings from ruckus.json.
+ *
+ * Shared by 'renovate check' (passed to the Renovate process) and 'renovate automate'
+ * (written into the Jenkinsfile) so both always behave the same way.
+ */
+export function buildRenovateEnv(options: RenovateEnvOptions): Record<string, string> {
+    const { provider, host, baseBranch, settings } = options;
+
+    const env: Record<string, string> = {
+        RENOVATE_PLATFORM: provider
     };
 
-    if (options.schedule) {
-        config.schedule = [options.schedule];
+    // Renovate needs to know the Gitea API address explicitly
+    if (provider === 'gitea') {
+        env.RENOVATE_ENDPOINT = `https://${host}/api/v1`;
     }
 
-    try {
-        fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
-        return true;
-    } catch {
-        return false;
-    }
+    // The base branch is sent under both names. Renovate ignores the env variable name it does not know,
+    // so this works before and after the baseBranches -> baseBranchPatterns rename.
+    env.RENOVATE_BASE_BRANCH_PATTERNS = JSON.stringify([baseBranch]);
+    env.RENOVATE_BASE_BRANCHES = JSON.stringify([baseBranch]);
+    env.RENOVATE_ONBOARDING = 'false';
+    env.RENOVATE_REQUIRE_CONFIG = 'optional';
+    env.RENOVATE_CONFIG = JSON.stringify(buildRenovateConfig(settings));
+    env.LOG_LEVEL = 'debug';
+
+    return env;
 }
-
-export function validateRenovateConfig(): boolean {
-    const configPath = path.join(process.cwd(), 'renovate.json');
-    if (!fs.existsSync(configPath)) return false;
-    
-    try {
-        const content = fs.readFileSync(configPath, 'utf-8');
-        const parsed = JSON.parse(content);
-        // Validasi struktur minimal
-        return !!parsed.extends;
-    } catch {
-        return false;
-    }
-}
-
-/**
- * Generates the Jenkinsfile string payload with hardcoded values
- */
-// export function generateJenkinsfile(provider: string, repoTarget: string, host: string): string {
-//     // If it is Gitea, we must explicitly provide the API endpoint
-//     const giteaEndpoint = provider.toLowerCase() === 'gitea' 
-//         ? `\n        RENOVATE_ENDPOINT = 'https://${host}/api/v1'` 
-//         : '';
-
-//     return `pipeline {
-//     agent any
-    
-//     triggers {
-//         cron('H * * * *') 
-//     }
-    
-//     environment {
-//         RENOVATE_TOKEN = credentials('renovate-token-id')
-//         RENOVATE_PLATFORM = '${provider}'${giteaEndpoint}
-//     }
-    
-//     stages {
-//         stage('Run Renovate') {
-//             steps {
-//                 sh 'npx --yes renovate ${repoTarget}'
-//             }
-//         }
-//     }
-// }`;
-// }
-
-/**
- * Pushes a file via the provider's REST API
- */
-// export async function pushFileViaAPI(
-//     provider: string,
-//     host: string,
-//     repoTarget: string,
-//     token: string,
-//     filePath: string,
-//     content: string,
-//     commitMessage: string
-// ): Promise<void> {
-//     const base64Content = Buffer.from(content).toString('base64');
-    
-//     let url = '';
-//     let method = 'POST';
-//     let headers: Record<string, string> = {
-//         'Content-Type': 'application/json',
-//         'Accept': 'application/json'
-//     };
-//     let body: any = {};
-
-//     switch (provider.toLowerCase()) {
-//         case 'github':
-//             // GitHub uses PUT for file creation
-//             url = `https://api.github.com/repos/${repoTarget}/contents/${filePath}`;
-//             method = 'PUT';
-//             headers['Authorization'] = `Bearer ${token}`;
-//             headers['Accept'] = 'application/vnd.github.v3+json';
-//             body = {
-//                 message: commitMessage,
-//                 content: base64Content
-//             };
-//             break;
-
-//         case 'gitea':
-//             url = `https://${host}/api/v1/repos/${repoTarget}/contents/${filePath}`;
-//             method = 'POST';
-//             headers['Authorization'] = `token ${token}`;
-//             body = {
-//                 message: commitMessage,
-//                 content: base64Content
-//             };
-//             break;
-
-//         case 'gitlab':
-//             // GitLab requires URL encoding for the repo target (namespace/project) and file path
-//             const encodedRepo = encodeURIComponent(repoTarget);
-//             const encodedPath = encodeURIComponent(filePath);
-//             url = `https://${host}/api/v4/projects/${encodedRepo}/repository/files/${encodedPath}`;
-//             method = 'POST';
-//             headers['PRIVATE-TOKEN'] = token;
-//             body = {
-//                 branch: 'main', // Ensure this matches the repository's default branch
-//                 commit_message: commitMessage,
-//                 encoding: 'base64',
-//                 content: base64Content
-//             };
-//             break;
-
-//         default:
-//             handleError(`Unsupported provider for API push: ${provider}`);
-//     }
-
-//     const response = await fetch(url, {
-//         method,
-//         headers,
-//         body: JSON.stringify(body)
-//     });
-
-//     if (!response.ok) {
-//         const errorData = await response.text();
-//         handleError(`Failed to push file via ${provider} API. Status: ${response.status}\nDetails: ${errorData}`);
-//     }
-// }

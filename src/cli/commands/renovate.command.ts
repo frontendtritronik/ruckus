@@ -7,8 +7,9 @@ import { handleError } from '../../core/errors';
 import { updateConfig, loadConfig } from '../../core/config';
 import { stripJsonComments } from '../../core/doctor'; 
 import { getSecureToken, saveSecureToken, validateToken } from '../../core/credentials';
-import { generateRenovateConfig, validateRenovateConfig } from '../../core/renovate';
-import { WORKING_BRANCH, checkIdempotency, createBranch, createPullRequest, generateJenkinsfile, getAuthHeaders, pushFileViaAPI, resolveDevBranch, } from '../../core/automate'
+import { RENOVATE_PACKAGE, RENOVATE_TIMEZONE, buildRenovateEnv, loadRenovateSettings, nodeVersionError } from '../../core/renovate';
+import { DEFAULT_CRON, WEEKDAYS, cronError, dailyCron, describeCron, hourlyCron, parseTime, weeklyCron } from '../../core/renovate/cron';
+import { JENKINS_NODEJS_TOOL, WORKING_BRANCH, checkIdempotency, createBranch, createPullRequest, generateJenkinsfile, listRenovatePullRequests, pushFileViaAPI, resolveDevBranch, resolveRepoContext } from '../../core/automate';
 
 export async function runRenovateCommand(args: string[]): Promise<void> {
     const subCommand = args[0];
@@ -16,13 +17,13 @@ export async function runRenovateCommand(args: string[]): Promise<void> {
     if (subCommand === 'init') {
         await handleInit(args);
     } else if (subCommand === 'check') {
-        handleCheck();
+        await handleCheck();
     } else if (subCommand === 'automate') {
-        handleJenkins();
+        await handleJenkins();
     } else if (subCommand === 'info') {
         handleInfo();
     } else {
-        handleError("Unknown renovate command. Try 'ruckus renovate init' or 'ruckus renovate check'");
+        handleError("Unknown renovate command. Try 'ruckus renovate init', 'check', 'automate' or 'info'");
     }
 }
 
@@ -126,13 +127,12 @@ async function handleInit(args: string[]) {
 
     console.log(''); 
 
-    // 5. Cek File Existing
-    const configPath = path.join(process.cwd(), 'renovate.json');
-    if (fs.existsSync(configPath)) {
+    // 5. Existing settings
+    if (loadConfig().renovate) {
         const overwrite = await prompts({
             type: 'confirm',
             name: 'confirm',
-            message: 'renovate.json already exists. Overwrite?',
+            message: 'Renovate settings already exist in ruckus.json. Overwrite?',
             initial: false
         });
         if (!overwrite.confirm) {
@@ -153,148 +153,205 @@ async function handleInit(args: string[]) {
             name: 'autoMerge',
             message: 'Enable auto-merge?',
             initial: false
-        },
-        {
-            type: 'confirm',
-            name: 'useSchedule',
-            message: 'Do you want to schedule Renovate? (If no, it can run anytime)',
-            initial: false
         }
     ]);
 
-    if (policies.autoPr === undefined) process.exit(1);
+    if (policies.autoPr === undefined || policies.autoMerge === undefined) process.exit(1);
 
-    let schedule = null;
-    if (policies.useSchedule) {
-        const schedulePrompt = await prompts({
-            type: 'text',
-            name: 'value',
-            message: 'Enter schedule (e.g., "before 5am on monday"):',
-            initial: 'before 5am on monday'
-        });
-        if (schedulePrompt.value === undefined) process.exit(1);
-        schedule = schedulePrompt.value;
-    }
+    // 6. Jenkins schedule (used by 'ruckus renovate automate')
+    const cron = await promptJenkinsSchedule();
+    if (!cron) process.exit(1);
 
-    // Save repo context to ruckus.json for the check command
-    updateConfig({ renovateProvider: provider, renovateRepoUrl: repoUrl } as any);
-
-    const isGenerated = generateRenovateConfig({ 
-        autoPr: policies.autoPr, 
-        autoMerge: policies.autoMerge, 
-        schedule 
+    // 7. Save everything locally. Nothing is written to the target repository.
+    updateConfig({
+        renovateProvider: provider,
+        renovateRepoUrl: repoUrl,
+        renovate: { autoPr: policies.autoPr, autoMerge: policies.autoMerge, cron }
     });
 
-    // 7. Generate & Validate
-    if (isGenerated) {
-        logger.success('Renovate configuration generated');
-        const isValid = validateRenovateConfig();
-        if (isValid) {
-            logger.success('Configuration validation passed\n');
-        } else {
-            logger.error('Configuration validation failed.\n');
-        }
-    } else {
-        handleError('Failed to generate renovate configuration.\n');
-    }
+    logger.success('Renovate settings saved to ruckus.json\n');
+    console.log(`   Provider          : ${provider}`);
+    console.log(`   Repository        : ${repoUrl}`);
+    console.log(`   Dependency PRs    : ${policies.autoPr ? 'Created immediately' : 'Created once checks settle'}`);
+    console.log(`   Automerge         : ${policies.autoMerge ? 'Enabled' : 'Disabled'}`);
+    console.log(`   Jenkins schedule  : ${describeCron(cron)} (${RENOVATE_TIMEZONE})\n`);
 
-    // 8. Petunjuk Manual (Kredensial lokal tidak otomatis masuk CI runner)
     console.log(`Next steps:
-  1. Configure the automation credential in the selected
-     CI/CD environment or Renovate runtime.
-  2. Verify repository permissions and automation setup.
-  3. Run the setup check to confirm readiness.\n`);
+  1. Run 'ruckus renovate check' to run Renovate on demand against the
+     repository's development branch.
+  2. Run 'ruckus renovate automate' to add a Jenkinsfile that runs Renovate
+     on the schedule above.
+  Settings stay in ruckus.json; nothing is pushed to the repository by init.\n`);
 }
 
-function handleCheck() {
-    const config = loadConfig() as any;
-    const provider = config.renovateProvider;
-    const repoUrl = config.renovateRepoUrl;
+/**
+ * Asks how often Jenkins should run Renovate and returns it as a Jenkins cron expression.
+ * Returns undefined when the user cancels.
+ */
+async function promptJenkinsSchedule(): Promise<string | undefined> {
+    console.log("Jenkins schedule for 'ruckus renovate automate' ('ruckus renovate check' runs on demand and ignores it).");
 
-    if (!provider || !repoUrl) {
-        handleError("Renovate is not initialized. Run 'ruckus renovate init' first.");
-    }
+    const modeAnswer = await prompts({
+        type: 'select',
+        name: 'mode',
+        message: 'How often should Jenkins run Renovate?',
+        choices: [
+            { title: `Daily (default: ${describeCron(DEFAULT_CRON)})`, value: 'daily' },
+            { title: 'Weekly', value: 'weekly' },
+            { title: 'Hourly', value: 'hourly' },
+            { title: 'Custom cron expression', value: 'custom' }
+        ],
+        initial: 0
+    });
+    const mode = modeAnswer.mode;
+    if (!mode) return undefined;
 
-    const token = getSecureToken(provider);
-    if (!token) {
-        handleError(`Local credential for ${provider} is missing. Please re-run init or configure it.`);
-    }
-
-    // Extract repository namespace/name for the Renovate CLI target
-    const match = repoUrl.match(/https?:\/\/[^/]+\/([^/]+\/[^/]+)/);
-    let repoTarget = match ? match[1] : null;
-
-    if (repoTarget && repoTarget.endsWith('.git')) {
-        repoTarget = repoTarget.slice(0, -4);
-    }
-
-    if (!repoTarget) {
-        handleError("Invalid repository URL stored in config.");
-    }
-
-    console.log(`\nStarting Renovate check for ${repoTarget}...\n`);
-
-    const hostMatch = repoUrl.match(/https?:\/\/([^/]+)/);
-    const host = hostMatch ? hostMatch[1] : '';
-
-    let onboardingConfigString = '{}';
-    const localConfigPath = path.join(process.cwd(), 'renovate.json');
-    if (fs.existsSync(localConfigPath)) {
-        try {
-            // Read the file the user just generated via init
-            const localConfig = fs.readFileSync(localConfigPath, 'utf-8');
-            
-            // We parse and re-stringify it to ensure it's valid JSON and minify it for the env var
-            const parsedConfig = JSON.parse(localConfig);
-            onboardingConfigString = JSON.stringify(parsedConfig);
-            
-            console.log("Found local renovate.json, attaching to onboarding PR configuration...\n");
-        } catch (e) {
-            console.warn("Found renovate.json but failed to parse it. Proceeding with default onboarding config.");
+    if (mode === 'daily' || mode === 'weekly') {
+        let dayOfWeek: number | undefined;
+        if (mode === 'weekly') {
+            const dayAnswer = await prompts({
+                type: 'select',
+                name: 'day',
+                message: 'On which day?',
+                choices: WEEKDAYS,
+                initial: 0
+            });
+            if (dayAnswer.day === undefined) return undefined;
+            dayOfWeek = dayAnswer.day;
         }
+
+        const timeAnswer = await prompts({
+            type: 'text',
+            name: 'time',
+            message: `At what time? (24-hour HH:MM, ${RENOVATE_TIMEZONE})`,
+            initial: '23:59',
+            validate: (value: string) => parseTime(value) ? true : 'Use 24-hour HH:MM, for example 23:59'
+        });
+        if (timeAnswer.time === undefined) return undefined;
+
+        const time = parseTime(timeAnswer.time)!;
+        return dayOfWeek === undefined
+            ? dailyCron(time.hour, time.minute)
+            : weeklyCron(dayOfWeek, time.hour, time.minute);
     }
+
+    if (mode === 'hourly') {
+        const minuteAnswer = await prompts({
+            type: 'number',
+            name: 'minute',
+            message: 'At which minute of the hour? (0-59)',
+            initial: 0,
+            min: 0,
+            max: 59
+        });
+        if (minuteAnswer.minute === undefined) return undefined;
+        return hourlyCron(minuteAnswer.minute);
+    }
+
+    const customAnswer = await prompts({
+        type: 'text',
+        name: 'cron',
+        message: 'Jenkins cron expression (minute hour day-of-month month day-of-week):',
+        initial: DEFAULT_CRON,
+        validate: (value: string) => cronError(value) ?? true
+    });
+    if (customAnswer.cron === undefined) return undefined;
+    return customAnswer.cron.trim();
+}
+
+/**
+ * On-demand Renovate run. Targets the same development branch as 'renovate automate',
+ * uses the settings saved by 'init', and pushes nothing to the repository (no onboarding).
+ */
+async function handleCheck(): Promise<void> {
+    // Fail before any API call or download: the latest Renovate cannot start on an old Node.js
+    const nodeError = nodeVersionError();
+    if (nodeError) handleError(nodeError);
+
+    const { provider, host, repoTarget, token, headers } = resolveRepoContext();
+    const settings = loadRenovateSettings();
+
+    console.log(`\nResolving development branch...`);
+    const targetDev = await resolveDevBranch(provider, host, repoTarget, headers);
+    logger.success(`Resolved target branch: ${targetDev.name} (SHA: ${targetDev.sha.substring(0, 7)})`);
+
+    console.log(`\nRunning Renovate on demand for ${repoTarget} on '${targetDev.name}'...`);
+    console.log('Onboarding is disabled and no files are pushed; settings come from ruckus.json.\n');
 
     const envVariables: Record<string, string> = {
         ...process.env as Record<string, string>,
-        RENOVATE_TOKEN: token,
-        RENOVATE_PLATFORM: provider,
-        RENOVATE_ONBOARDING_CONFIG: onboardingConfigString,
-        LOG_LEVEL: 'debug'
+        ...buildRenovateEnv({ provider, host, baseBranch: targetDev.name, settings }),
+        RENOVATE_TOKEN: token
     };
 
-    // Renovate butuh tahu alamat API Gitea secara eksplisit
-    if (provider === 'gitea' && host) {
-        envVariables.RENOVATE_ENDPOINT = `https://${host}/api/v1`;
+    // Show which Renovate version runs: versions that predate the baseBranches -> baseBranchPatterns rename ignore the base branch
+    try {
+        const version = execSync(`npx --yes ${RENOVATE_PACKAGE} --version`, {
+            encoding: 'utf-8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            env: envVariables
+        }).toString().trim();
+        if (version) console.log(`Renovate version: ${version}\n`);
+    } catch {
+        // Informational only; the run below reports real failures
     }
 
     try {
         // Execute Renovate via npx, passing the local token as an environment variable
-        execSync(`npx --yes renovate ${repoTarget}`, {
+        execSync(`npx --yes ${RENOVATE_PACKAGE} ${repoTarget}`, {
             stdio: 'inherit',
             env: envVariables
         });
-        logger.success('Renovate check completed successfully.');
+        logger.success('Renovate run completed successfully.');
     } catch (error) {
-        handleError("Renovate check failed. See the logs above for details.");
+        handleError("Renovate run failed. See the logs above for details.");
+    }
+
+    await reportRenovatePullRequests(provider, host, repoTarget, headers, targetDev.name);
+}
+
+/**
+ * Lists the open Renovate PRs with the branch each one targets, and flags any that do not
+ * target the branch this run used (for example PRs left over from earlier runs on the default branch).
+ */
+async function reportRenovatePullRequests(provider: string, host: string, repoTarget: string, headers: Record<string, string>, expectedBranch: string): Promise<void> {
+    try {
+        const pullRequests = await listRenovatePullRequests(provider, host, repoTarget, headers);
+
+        console.log(`\nOpen Renovate pull requests in ${repoTarget}:`);
+        if (pullRequests.length === 0) {
+            console.log('   (none)\n');
+            return;
+        }
+
+        for (const pr of pullRequests) {
+            const matches = pr.baseBranch === expectedBranch;
+            console.log(`   ${matches ? '[✓]' : '[!]'} #${pr.number} -> ${pr.baseBranch}  ${pr.title}`);
+            if (!matches) console.log(`        ${pr.url}`);
+        }
+        console.log('');
+
+        const mismatched = pullRequests.filter(pr => pr.baseBranch !== expectedBranch);
+        if (mismatched.length === 0) {
+            logger.success(`All ${pullRequests.length} open Renovate PR(s) target '${expectedBranch}'.`);
+        } else {
+            logger.warning(
+                `${mismatched.length} open Renovate PR(s) target a different branch than '${expectedBranch}': ` +
+                `${mismatched.map(pr => `#${pr.number} -> ${pr.baseBranch}`).join(', ')}. ` +
+                `Possible causes: (1) they were created by an earlier run: close them and delete their renovate/* branches, ` +
+                `then the next run recreates the updates against '${expectedBranch}'; ` +
+                `(2) the Renovate version printed above does not support the base-branch setting; ` +
+                `(3) a renovate.json on the repository's default branch sets baseBranches/baseBranchPatterns, which overrides what ruckus passes.`
+            );
+        }
+    } catch (error) {
+        logger.warning(`Could not list pull requests to verify their target branch: ${(error as Error).message}`);
     }
 }
 
 export async function handleJenkins(): Promise<void> {
-    const config = loadConfig();
-    const provider = config.renovateProvider?.toLowerCase();
-    const repoUrl = config.renovateRepoUrl;
-
-    if (!provider || !repoUrl) handleError("Renovate is not initialized. Run 'ruckus renovate init' first.");
-    const token = getSecureToken(provider);
-    if (!token) handleError(`Local credential for ${provider} is missing. Please re-run init or configure it.`);
-
-    const match = repoUrl.match(/https?:\/\/([^/]+)\/([^/]+\/[^/]+?)(?:\.git)?$/);
-    if (!match || !match[1] || !match[2]) {
-        handleError("Invalid repository URL stored in config. Could not extract host and repo target.");
-    }
-    const host = match[1];
-    const repoTarget = match[2];
-    const headers = getAuthHeaders(provider, token);
+    const { provider, host, repoTarget, headers } = resolveRepoContext();
+    const settings = loadRenovateSettings();
 
     try {
         console.log(`\nResolving development branch...`);
@@ -310,7 +367,7 @@ export async function handleJenkins(): Promise<void> {
         logger.success(`Branch created successfully.`);
 
         console.log(`\nPushing Jenkinsfile.renovate to repository...`);
-        const jenkinsfileContent = generateJenkinsfile(provider, repoTarget, host, targetDev.name);
+        const jenkinsfileContent = generateJenkinsfile(provider, repoTarget, host, targetDev.name, settings);
         await pushFileViaAPI(provider, host, repoTarget, jenkinsfileContent, headers);
         logger.success(`File pushed successfully.`);
 
@@ -320,11 +377,15 @@ export async function handleJenkins(): Promise<void> {
 
         console.log('');
         console.log('AUTOMATION SETUP COMPLETE');
+        console.log(`Jenkins will run Renovate ${describeCron(settings.cron)} (${RENOVATE_TIMEZONE}) against '${targetDev.name}'.`);
+        console.log('Renovate settings are embedded in the Jenkinsfile; no renovate.json is needed in the repository.\n');
         console.log(`1. Review and merge the automated PR:\n    ${prUrl}\n`);
-        console.log('2. Go to your Jenkins Dashboard -> Manage Jenkins -> Credentials');
-        console.log('3. Add a new "Secret text" credential with the ID: renovate-token-id');
-        console.log('4. Create a new "Pipeline from SCM" job pointing to Jenkinsfile.renovate\n');
-        console.log('5. Build once to trigger the automation\n');
+        console.log(`2. Go to Jenkins Dashboard -> Manage Jenkins -> Tools -> NodeJS installations (needs the NodeJS plugin)`);
+        console.log(`   and add an installation named exactly: ${JENKINS_NODEJS_TOOL} (Node.js 24)`);
+        console.log('3. Go to Manage Jenkins -> Credentials');
+        console.log('4. Add a new "Secret text" credential with the ID: renovate-token-id');
+        console.log('5. Create a new "Pipeline from SCM" job pointing to Jenkinsfile.renovate\n');
+        console.log('6. Build once to trigger the automation\n');
         
     } catch (error) {
         // If an explicit throw wasn't caught by handleError
@@ -336,6 +397,25 @@ export function handleInfo(): void {
     console.log('\nruckus renovate info - Reading Renovate configuration...\n');
     
     const cwd = process.cwd();
+
+    // Settings saved by 'ruckus renovate init' live in ruckus.json, not in a renovate.json
+    let managedSettings: ReturnType<typeof loadConfig> | null = null;
+    try {
+        managedSettings = loadConfig();
+    } catch (error) {
+        logger.warning((error as Error).message);
+    }
+    const ruckusRenovate = managedSettings?.renovate;
+
+    if (managedSettings && ruckusRenovate) {
+        console.log('   --- Ruckus Renovate Settings (ruckus.json) ---');
+        console.log(`   Provider          : ${managedSettings.renovateProvider ?? 'Not set'}`);
+        console.log(`   Repository        : ${managedSettings.renovateRepoUrl ?? 'Not set'}`);
+        console.log(`   Dependency PRs    : ${ruckusRenovate.autoPr ? 'Created immediately' : 'Created once checks settle'}`);
+        console.log(`   Automerge         : ${ruckusRenovate.autoMerge ? 'Enabled' : 'Disabled'}`);
+        console.log(`   Jenkins Schedule  : ${describeCron(ruckusRenovate.cron)} (${RENOVATE_TIMEZONE})`);
+        console.log("   Run Modes         : 'check' runs on demand, 'automate' installs the Jenkins job; no renovate.json is pushed\n");
+    }
     
     // List of commonly used Renovate configuration locations
     const possibleLocations = [
@@ -360,8 +440,12 @@ export function handleInfo(): void {
     }
 
     if (!foundConfigPath) {
+        if (ruckusRenovate) {
+            console.log('   [i] No renovate.json in this project. That is expected: ruckus passes the settings above to Renovate directly.\n');
+            return;
+        }
         logger.warning('No Renovate configuration found in this project.');
-        console.log('   [i] Recommendation: Create a renovate.json file to manage dependency updates or run ruckus renovate init.');
+        console.log("   [i] Recommendation: Run 'ruckus renovate init' to configure Renovate for the target repository.");
         return;
     }
 
