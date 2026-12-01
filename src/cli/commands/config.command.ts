@@ -17,6 +17,11 @@ export function runConfigCommand(): void {
         if (config.renovateRepoUrl) {
             console.log('Renovate URL'.padEnd(20) + config.renovateRepoUrl);
         }
+        if (config.renovate) {
+            console.log('Renovate Auto PR'.padEnd(20) + config.renovate.autoPr);
+            console.log('Renovate Automerge'.padEnd(20) + config.renovate.autoMerge);
+            console.log('Jenkins Cron'.padEnd(20) + config.renovate.cron);
+        }
 
         console.log('');
         

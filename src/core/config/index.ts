@@ -2,12 +2,20 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { logger } from '../logger';
 
+export interface RenovateSettings {
+    autoPr: boolean;
+    autoMerge: boolean;
+    /** Jenkins cron spec used by 'ruckus renovate automate' (e.g. '59 23 * * *') */
+    cron: string;
+}
+
 export interface RuckusConfig {
     // naming: string;
     // featuresDirectory: string;
     includeTests: boolean;
     renovateProvider?: string;
     renovateRepoUrl?: string;
+    renovate?: RenovateSettings;
 }
 
 const defaultConfig: RuckusConfig = {
@@ -65,6 +73,14 @@ export function loadConfig(): RuckusConfig {
             if ('renovateRepoUrl' in userConfig && typeof userConfig.renovateRepoUrl === 'string') {
                 validatedConfig.renovateRepoUrl = userConfig.renovateRepoUrl;
             }
+            if ('renovate' in userConfig) {
+                const r = userConfig.renovate;
+                if (r && typeof r === 'object' && typeof r.autoPr === 'boolean' && typeof r.autoMerge === 'boolean' && typeof r.cron === 'string') {
+                    validatedConfig.renovate = { autoPr: r.autoPr, autoMerge: r.autoMerge, cron: r.cron };
+                } else {
+                    logger.warning("Invalid 'renovate' block in ruckus.json. Expected { autoPr: boolean, autoMerge: boolean, cron: string }. Run 'ruckus renovate init' to regenerate it.");
+                }
+            }
         }
 
         return validatedConfig;
@@ -80,6 +96,20 @@ export function loadConfig(): RuckusConfig {
 export function updateConfig(newValues: Partial<RuckusConfig>): void {
     const configPath = path.join(process.cwd(), 'ruckus.json');
     const currentConfig = loadConfig();
-    const updatedConfig = { ...currentConfig, ...newValues };
+
+    // Keep keys this module does not validate (e.g. 'rules', 'naming') instead of dropping them on save
+    let rawConfig: Record<string, unknown> = {};
+    if (fs.existsSync(configPath)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                rawConfig = parsed;
+            }
+        } catch {
+            // loadConfig() above already reports invalid JSON
+        }
+    }
+
+    const updatedConfig = { ...rawConfig, ...currentConfig, ...newValues };
     fs.writeFileSync(configPath, JSON.stringify(updatedConfig, null, 2));
 }

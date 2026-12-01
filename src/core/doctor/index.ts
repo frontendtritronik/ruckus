@@ -2,6 +2,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { logger } from '../../core/logger';
+import { loadConfig } from '../../core/config';
 
 export interface DoctorStats {
     passed: number;
@@ -343,9 +344,22 @@ export function checkRenovateSetup(cwd: string, stats: DoctorStats) {
             logger.info('Note: Check does not cover semantic validity of Renovate schema rules.');
         }
     } else {
-        logger.warning('Renovate configuration not found.');
-        stats.warnings++;
-        console.log('   [i] Recommendation: Create a renovate.json file at the project root to enable structured automatic dependency updates.');
+        // Settings from 'ruckus renovate init' live in ruckus.json instead of a renovate.json
+        let managedBySettings = false;
+        try {
+            managedBySettings = !!loadConfig().renovate;
+        } catch {
+            // An unreadable ruckus.json is reported by the doctor command itself
+        }
+
+        if (managedBySettings) {
+            console.log("   [✓] Renovate settings found in ruckus.json (managed by 'ruckus renovate init')");
+            stats.passed++;
+        } else {
+            logger.warning('Renovate configuration not found.');
+            stats.warnings++;
+            console.log("   [i] Recommendation: Run 'ruckus renovate init' to configure Renovate for the target repository.");
+        }
     }
 }
 

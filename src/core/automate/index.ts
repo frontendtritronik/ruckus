@@ -1,6 +1,12 @@
 import { handleError } from '../../core/errors';
+import { RenovateSettings, loadConfig } from '../config';
+import { getSecureToken } from '../credentials';
+import { logger } from '../logger';
+import { RENOVATE_PACKAGE, RENOVATE_TIMEZONE, buildRenovateEnv } from '../renovate';
 
 export const WORKING_BRANCH = 'chore/jenkins-renovate';
+// Name of the NodeJS tool (Node.js 24) that must exist in Jenkins: Manage Jenkins > Tools > NodeJS installations
+export const JENKINS_NODEJS_TOOL = 'nodejs24';
 const FILE_NAME = 'Jenkinsfile.renovate';
 
 // Helper to generate the headers based on the provider
@@ -20,26 +26,116 @@ export function getAuthHeaders(provider: string, token: string): Record<string, 
     return headers;
 }
 
+export interface RepoContext {
+    provider: string;
+    host: string;
+    repoTarget: string;
+    token: string;
+    headers: Record<string, string>;
+}
+
+/**
+ * Reads the provider, repository URL and credential saved by 'ruckus renovate init'.
+ * Shared by 'renovate check' and 'renovate automate' so both resolve the same repository.
+ */
+export function resolveRepoContext(): RepoContext {
+    const config = loadConfig();
+    const provider = config.renovateProvider?.toLowerCase();
+    const repoUrl = config.renovateRepoUrl?.trim().replace(/\/+$/, '');
+
+    if (!provider || !repoUrl) handleError("Renovate is not initialized. Run 'ruckus renovate init' first.");
+
+    const token = getSecureToken(provider);
+    if (!token) handleError(`Local credential for ${provider} is missing. Please re-run init or configure it.`);
+
+    const match = repoUrl.match(/https?:\/\/([^/]+)\/([^/]+\/[^/]+?)(?:\.git)?$/);
+    if (!match || !match[1] || !match[2]) {
+        handleError("Invalid repository URL stored in config. Could not extract host and repo target.");
+    }
+
+    return {
+        provider,
+        host: match[1],
+        repoTarget: match[2],
+        token,
+        headers: getAuthHeaders(provider, token)
+    };
+}
+
 // ==========================================
 // PHASE 1: Target Branch Resolution
 // ==========================================
-export async function resolveDevBranch(provider: string, host: string, repoTarget: string, headers: Record<string, string>) {
-    let url = '';
+const MAX_BRANCH_PAGES = 50;
+
+function describeFetchError(error: unknown): string {
+    const err = error as any;
+    const cause = err?.cause?.code || err?.cause?.message;
+    return cause ? `${err?.message} (${cause})` : String(err?.message ?? error);
+}
+
+async function fetchAllBranches(provider: string, host: string, repoTarget: string, headers: Record<string, string>): Promise<any[]> {
     const encodedRepo = encodeURIComponent(repoTarget);
+    let baseUrl = '';
+    let pageQuery = (page: number) => `per_page=100&page=${page}`;
 
-    if (provider === 'github') url = `https://api.github.com/repos/${repoTarget}/branches`;
-    else if (provider === 'gitea') url = `https://${host}/api/v1/repos/${repoTarget}/branches`;
-    else if (provider === 'gitlab') url = `https://${host}/api/v4/projects/${encodedRepo}/repository/branches`;
+    if (provider === 'github') {
+        baseUrl = `https://api.github.com/repos/${repoTarget}/branches`;
+    } else if (provider === 'gitea') {
+        baseUrl = `https://${host}/api/v1/repos/${repoTarget}/branches`;
+        pageQuery = (page) => `limit=50&page=${page}`;
+    } else if (provider === 'gitlab') {
+        baseUrl = `https://${host}/api/v4/projects/${encodedRepo}/repository/branches`;
+    } else {
+        handleError(`Unsupported provider '${provider}'.`);
+    }
 
-    const response = await fetch(url, { headers });
-    if (!response.ok) handleError(`Failed to fetch branches. Status: ${response.status}`);
+    // The branch API is paginated; reading only the first page could miss 'dev'/'develop' in repos with many branches
+    const branches: any[] = [];
+    let previousFirstName: string | undefined;
 
-    const branches: any[] = await response.json();
+    for (let page = 1; page <= MAX_BRANCH_PAGES; page++) {
+        let response: Response;
+        try {
+            response = await fetch(`${baseUrl}?${pageQuery(page)}`, { headers });
+        } catch (error) {
+            handleError(`Could not reach ${host} to list the branches of ${repoTarget}: ${describeFetchError(error)}`);
+        }
+
+        if (response.status === 401 || response.status === 403) {
+            handleError(`Token was rejected, lacks permission, or hit an API rate limit while listing the branches of ${repoTarget} on ${host} (HTTP ${response.status}). Check the stored ${provider} credential.`);
+        }
+        if (response.status === 404) {
+            handleError(`Repository ${repoTarget} was not found on ${host}, or the token cannot see it.`);
+        }
+        if (!response.ok) {
+            handleError(`Failed to fetch the branches of ${repoTarget}. Status: ${response.status}`);
+        }
+
+        const batch: any[] = await response.json();
+        if (!Array.isArray(batch) || batch.length === 0) break;
+
+        // Guard against an API that ignores the page parameter and keeps returning the same page
+        const firstName: string | undefined = batch[0]?.name;
+        if (page > 1 && firstName === previousFirstName) break;
+        previousFirstName = firstName;
+
+        branches.push(...batch);
+    }
+
+    return branches;
+}
+
+export async function resolveDevBranch(provider: string, host: string, repoTarget: string, headers: Record<string, string>) {
+    const branches = await fetchAllBranches(provider, host, repoTarget, headers);
+
     const devRegex = /^dev/i;
-
     const devBranches = branches.filter(b => devRegex.test(b.name));
+
     if (devBranches.length === 0) {
-        handleError("No development branch (dev, develop, development) found. This command requires a dev branch to target.");
+        const names = branches.map(b => b.name);
+        const shown = names.slice(0, 10).join(', ') + (names.length > 10 ? `, ... (+${names.length - 10} more)` : '');
+        logger.warning(`Branches found in ${repoTarget}: ${shown || '(none)'}`);
+        handleError(`No development branch found in ${repoTarget}. Expected a branch named dev, develop or development (or any branch starting with 'dev'). Create one and run the command again.`);
     }
 
     // Priority: dev -> develop -> development -> anything else starting with 'dev'
@@ -48,10 +144,77 @@ export async function resolveDevBranch(provider: string, host: string, repoTarge
                         || devBranches.find(b => b.name.toLowerCase() === 'development') 
                         || devBranches[0];
 
+    if (!['dev', 'develop', 'development'].includes(selectedBranch.name.toLowerCase())) {
+        logger.warning(`No dev, develop or development branch found. Falling back to '${selectedBranch.name}' (the first branch starting with 'dev').`);
+    }
+
     // GitHub uses commit.sha, Gitea/GitLab use commit.id
-    const sha = selectedBranch.commit.sha || selectedBranch.commit.id; 
-    
+    const sha: string | undefined = selectedBranch.commit?.sha || selectedBranch.commit?.id;
+    if (!sha) handleError(`Could not read the latest commit of branch '${selectedBranch.name}' in ${repoTarget}.`);
+
     return { name: selectedBranch.name, sha };
+}
+
+export interface RenovatePullRequest {
+    number: number;
+    title: string;
+    url: string;
+    headBranch: string;
+    baseBranch: string;
+}
+
+const MAX_PR_PAGES = 10;
+
+/**
+ * Lists the open pull/merge requests opened from Renovate branches ('renovate/*'),
+ * including the branch each one targets. Used by 'renovate check' to verify the target branch.
+ */
+export async function listRenovatePullRequests(provider: string, host: string, repoTarget: string, headers: Record<string, string>): Promise<RenovatePullRequest[]> {
+    const encodedRepo = encodeURIComponent(repoTarget);
+    let baseUrl = '';
+    let pageQuery = (page: number) => `state=open&per_page=100&page=${page}`;
+
+    if (provider === 'github') {
+        baseUrl = `https://api.github.com/repos/${repoTarget}/pulls`;
+    } else if (provider === 'gitea') {
+        baseUrl = `https://${host}/api/v1/repos/${repoTarget}/pulls`;
+        pageQuery = (page) => `state=open&limit=50&page=${page}`;
+    } else if (provider === 'gitlab') {
+        baseUrl = `https://${host}/api/v4/projects/${encodedRepo}/merge_requests`;
+        pageQuery = (page) => `state=opened&per_page=100&page=${page}`;
+    } else {
+        return [];
+    }
+
+    const pullRequests: RenovatePullRequest[] = [];
+    let previousFirstNumber: number | undefined;
+
+    for (let page = 1; page <= MAX_PR_PAGES; page++) {
+        const response = await fetch(`${baseUrl}?${pageQuery(page)}`, { headers });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const batch: any[] = await response.json();
+        if (!Array.isArray(batch) || batch.length === 0) break;
+
+        // GitHub/Gitea use number, head.ref, base.ref, html_url; GitLab uses iid, source_branch, target_branch, web_url
+        const firstNumber: number | undefined = batch[0]?.number ?? batch[0]?.iid;
+        if (page > 1 && firstNumber === previousFirstNumber) break;
+        previousFirstNumber = firstNumber;
+
+        for (const pr of batch) {
+            const headBranch: string = pr.head?.ref ?? pr.source_branch ?? '';
+            if (!headBranch.startsWith('renovate/')) continue;
+            pullRequests.push({
+                number: pr.number ?? pr.iid,
+                title: pr.title ?? '',
+                url: pr.html_url ?? pr.web_url ?? '',
+                headBranch,
+                baseBranch: pr.base?.ref ?? pr.target_branch ?? ''
+            });
+        }
+    }
+
+    return pullRequests;
 }
 
 // ==========================================
@@ -118,20 +281,38 @@ export async function createBranch(provider: string, host: string, repoTarget: s
 // ==========================================
 // PHASE 4: Payload Generation & File Push
 // ==========================================
-export function generateJenkinsfile(provider: string, repoTarget: string, host: string, devBranchName: string): string {
-    const giteaEndpoint = provider === 'gitea' ? `\n        RENOVATE_ENDPOINT = 'https://${host}/api/v1'` : '';
-    return `pipeline {
+// Escapes a value for use inside a single-quoted Groovy string (no interpolation happens in those)
+function groovyEscape(value: string): string {
+    return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+export function generateJenkinsfile(provider: string, repoTarget: string, host: string, devBranchName: string, settings: RenovateSettings): string {
+    // Same environment 'ruckus renovate check' uses, so both target the same branch with the same settings
+    const env = buildRenovateEnv({ provider, host, baseBranch: devBranchName, settings });
+    const envLines = Object.entries(env)
+        .map(([key, value]) => `        ${key} = '${groovyEscape(value)}'`)
+        .join('\n');
+
+    // Jenkins evaluates the cron in the controller's timezone unless the spec starts with a TZ= line
+    const cronSpec = `TZ=${RENOVATE_TIMEZONE}\\n${groovyEscape(settings.cron)}`;
+
+    return `// Generated by 'ruckus renovate automate'. Renovate runs without onboarding;
+// all of its settings are in the environment block below, nothing is read from the repository.
+pipeline {
     agent any
-    triggers { cron('59 23 * * *') }
+    tools { nodejs '${groovyEscape(JENKINS_NODEJS_TOOL)}' }
+    triggers { cron('${cronSpec}') }
     environment {
         RENOVATE_TOKEN = credentials('renovate-token-id')
-        RENOVATE_PLATFORM = '${provider}'${giteaEndpoint}
-        RENOVATE_BASE_BRANCHES = '${devBranchName}'
-        LOG_LEVEL = 'debug'
+${envLines}
     }
     stages {
         stage('Run Renovate') {
-            steps { sh 'npx --yes renovate ${repoTarget}' }
+            steps {
+                sh 'node --version'
+                sh 'npx --yes ${RENOVATE_PACKAGE} --version'
+                sh 'npx --yes ${RENOVATE_PACKAGE} ${repoTarget}'
+            }
         }
     }
 }`;

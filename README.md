@@ -56,10 +56,14 @@ Now you can run commands like: `npm run ruckus info`
 - `ruckus inspect component <component-path>` : Inspect a TSX component and output its analyzed model
 
 ### Renovate Tools for Dependency Management
-- `ruckus renovate init` : Initialize Renovate configuration for the project
-- `ruckus renovate check` : Setup renovate to target repo or check for dependency updates
-- `ruckus renovate automate` : Push Jenkinsfile to target repo for automation
+- `ruckus renovate init` : Save the target repository, credential and Renovate settings (PR creation, automerge, Jenkins schedule) to `ruckus.json`. Nothing is pushed to the repository.
+- `ruckus renovate check` : Run Renovate on demand against the repository's development branch (`dev`, `develop` or `development`) using the settings from `init`. No onboarding and no files are pushed.
+- `ruckus renovate automate` : Open a PR that adds `Jenkinsfile.renovate` (cron trigger + the same Renovate settings) to the development branch
 - `ruckus renovate info` : Display Renovate-specific configuration info
+
+`check` runs the latest Renovate on your machine, which needs Node.js 24 or newer (the command stops with a clear message otherwise). The Jenkins job gets Node.js 24 from the `nodejs24` tool (see below).
+
+`check` and `automate` pick the target branch with the same algorithm (`dev`, then `develop`, then `development`, then the first branch starting with `dev`) and fail with a clear message when no such branch exists. Renovate never reads a `renovate.json` from the repository in this setup: the settings travel as environment variables, so nothing is committed to `main`.
 
 ### Code Health & Standards
 - `ruckus doctor` : Run a health check on the current project setup
@@ -133,6 +137,15 @@ The structure of generated features is completely data-driven. To add new files,
 ## Jenkins Automation for Renovate
 To set up continuous dependency updates using the `renovate automate` command, follow these steps to configure your Jenkins environment:
 
+**Step 0: Install Node.js 24 in Jenkins**
+The generated Jenkinsfile runs Renovate with `tools { nodejs 'nodejs24' }`, so Jenkins needs the NodeJS plugin and a matching tool:
+1. Install the NodeJS plugin (Manage Jenkins > Plugins).
+2. Go to Manage Jenkins > Tools > NodeJS installations > Add NodeJS.
+3. Set Name to exactly `nodejs24` and choose a Node.js 24.x version (Install automatically).
+4. Click Save. The build log prints `node --version` so you can confirm it.
+
+To use a different tool name, change `JENKINS_NODEJS_TOOL` in `src/core/automate/index.ts`, or edit the `tools` line in `Jenkinsfile.renovate`.
+
 **Step 1: Set Up the Credential**
 1. Open your Jenkins Dashboard and go to Manage Jenkins > Credentials.
 2. Click System > Global credentials (unrestricted) > Add Credentials.
@@ -158,7 +171,9 @@ To set up continuous dependency updates using the `renovate automate` command, f
 3. Verify that Jenkins successfully masks the token, logs into the provider, and executes npx --yes renovate your-repo/target.
 4. Refresh the Jenkins page to confirm that build #2 triggers automatically based on your configured schedule.
 
-*Note: The default trigger is everyday at 23:59 PM. Modify Jenkinsfile to change trigger.*
+*Note: The trigger comes from the schedule you chose in `ruckus renovate init` (default: every day at 23:59, Asia/Jakarta). To change it later, edit the `cron(...)` line in `Jenkinsfile.renovate` on the development branch.*
+
+*The Renovate settings are embedded in the Jenkinsfile's `environment` block, so no `renovate.json` is needed in the repository. The target branch is fixed in the Jenkinsfile when `automate` runs; if the development branch is renamed, update `RENOVATE_BASE_BRANCH_PATTERNS` (and `RENOVATE_BASE_BRANCHES`) there. Both names are sent so older and newer Renovate versions understand the setting.*
 
 ## Contributing to Ruckus
 

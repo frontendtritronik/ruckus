@@ -12,4 +12,4 @@ build/
 # Logs
 npm-debug.log*
 
-renovate.json
+ruckus.json

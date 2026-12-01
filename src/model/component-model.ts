@@ -91,6 +91,8 @@ export interface ComponentModel {
   effects: string[];
   dependencies: DependencyModel[];
   providers: string[];
+  providerRequirements?: ProviderRequirementModel[];
+  hookBindings?: HookBindingModel[];
   asyncFlows: AsyncFlowModel[];
   diagnostics: Diagnostic[];
 }
@@ -180,3 +182,32 @@ export const MODE_PROFILES: Record<ModeName, ModeProfile> = {
     allowAsyncWorkflows: true,
   },
 };
+
+// Add these interfaces alongside the existing ones in src/model/component-model.ts
+
+export type ProviderKind = 'router' | 'query-client' | 'i18n' | 'context' | 'store';
+
+export interface ProviderRequirementModel {
+  kind: ProviderKind;
+  sourcePackage: string;
+  hooksUsed: string[];
+}
+
+export type HookBindingKind =
+  | 'query'
+  | 'mutation'
+  | 'router'
+  | 'store'
+  | 'session'
+  | 'i18n'
+  | 'context';
+
+export interface HookBindingModel {
+  hookName: string;
+  source: string;
+  kind: HookBindingKind;
+  assignedVar?: string; // e.g., "loginMutation"
+  destructuredProps?: string[]; // e.g., ["login", "requireMfa", "status"]
+  loadingText?: string; // e.g., "Signing in..."
+  errorText?: string; // e.g., "Failed to login. Please check your credentials."
+}

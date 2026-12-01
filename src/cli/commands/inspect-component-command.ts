@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { analyzeBasicComponent } from '../../analyzer/basic-analyzer.js';
 import { analyzeIntermediateComponent } from '../../analyzer/intermediate-analyzer.js';
+import { analyzeAdvancedComponent } from '../../analyzer/advanced-analyzer.js';
 import { parseTsxFile } from '../../analyzer/tsx-parser.js';
 import {
   MODE_PROFILES,
@@ -58,7 +59,7 @@ export function parseInspectComponentArgs(
     return {
       error:
         'Component path is required.\n' +
-        'Usage: ruckus inspect component <component-path> [--mode <basic|intermediate|advanced>] [--out <file-path>]',
+        'Usage: fe-toolkit inspect component <component-path> [--mode <basic|intermediate|advanced>] [--out <file-path>]',
     };
   }
 
@@ -81,13 +82,6 @@ export function runInspectComponent(
     };
   }
 
-  if (mode === 'advanced') {
-    return {
-      exitCode: 1,
-      output: 'Mode "advanced" is not yet implemented. Use --mode basic or --mode intermediate.',
-    };
-  }
-
   const parsed = parseTsxFile(options.componentPath);
   if (!parsed.sourceFile) {
     const msg = parsed.diagnostics.map((d) => `[${d.code}] ${d.message}`).join('\n');
@@ -95,9 +89,11 @@ export function runInspectComponent(
   }
 
   const model =
-    mode === 'intermediate'
-      ? analyzeIntermediateComponent(parsed.sourceFile)
-      : analyzeBasicComponent(parsed.sourceFile);
+    mode === 'advanced'
+      ? analyzeAdvancedComponent(parsed.sourceFile)
+      : mode === 'intermediate'
+        ? analyzeIntermediateComponent(parsed.sourceFile)
+        : analyzeBasicComponent(parsed.sourceFile);
 
   const jsonOutput = JSON.stringify(model, null, 2);
 
