@@ -135,45 +135,104 @@ The structure of generated features is completely data-driven. To add new files,
 - File-Specific Naming (Override): You can force a specific file to use a different casing (e.g., React components using PascalCase) by adding the "naming" property, overriding the global project config. **Tentative**
 
 ## Jenkins Automation for Renovate
-To set up continuous dependency updates using the `renovate automate` command, follow these steps to configure your Jenkins environment:
 
-**Step 0: Install Node.js 24 in Jenkins**
-The generated Jenkinsfile runs Renovate with `tools { nodejs 'nodejs24' }`, so Jenkins needs the NodeJS plugin and a matching tool:
-1. Install the NodeJS plugin (Manage Jenkins > Plugins).
-2. Go to Manage Jenkins > Tools > NodeJS installations > Add NodeJS.
-3. Set Name to exactly `nodejs24` and choose a Node.js 24.x version (Install automatically).
-4. Click Save. The build log prints `node --version` so you can confirm it.
+`ruckus renovate automate` opens a pull request that adds `Jenkinsfile.renovate` to your development branch. The file contains everything Jenkins needs: the cron trigger you chose in `init`, the Node.js 24 tool, and the Renovate settings. Nothing is committed to `main`, and no `renovate.json` is needed.
 
-To use a different tool name, change `JENKINS_NODEJS_TOOL` in `src/core/automate/index.ts`, or edit the `tools` line in `Jenkinsfile.renovate`.
+### Overview
 
-**Step 1: Set Up the Credential**
-1. Open your Jenkins Dashboard and go to Manage Jenkins > Credentials.
-2. Click System > Global credentials (unrestricted) > Add Credentials.
-3. Set Kind to Secret text.
-4. In the Secret field, paste your Personal Access Token (from GitHub, Gitea, or GitLab).
-5. In the ID field, type exactly: renovate-token-id.
-6. Click Create.
+| # | Where | What |
+|---|-------|------|
+| 0 | Terminal | `ruckus renovate init`, then `ruckus renovate automate` (opens the PR) |
+| 1 | Jenkins | Install Node.js 24 as a tool named `nodejs24` |
+| 2 | Jenkins | Add the Renovate token as a credential with ID `renovate-token-id` |
+| 3 | Jenkins | Create a Pipeline job that reads `Jenkinsfile.renovate` |
+| 4 | Jenkins | Click Build Now and check the result |
+| 5 | Git provider | Merge the setup PR, then point the job at the development branch |
 
-**Step 2: Create the Pipeline Job**
-1. Go back to the Jenkins Dashboard and click New Item.
-2. Enter a name (e.g., renovate-pipeline-test), select Pipeline, and click OK.
-3. Scroll down to the Pipeline section at the bottom of the configuration page.
-4. Change the Definition dropdown to Pipeline script from SCM.
-5. Change the SCM dropdown to Git.
-6. Enter your Repository URL. If your repository is private, select your Git credentials in the Credentials dropdown (this is for cloning the repo, separate from the Renovate token).
-7. Under Branches to build, change */master to */chore/jenkins-renovate (this allows you to test the pipeline before merging the Pull Request).
-8. Change the Script Path to exactly Jenkinsfile.renovate.
-9. Click Save.
+You can test the pipeline right away: steps 1 to 4 work before the setup PR is merged, because the job reads the Jenkinsfile from the `chore/jenkins-renovate` branch.
 
-**Step 3: Run and Verify the Cron Trigger**
-1. In Jenkins, a pipeline must run at least once for it to read the Jenkinsfile and register the triggers block. Click Build Now manually on the left menu.
-2. Click the #1 build history item and select Console Output.
-3. Verify that Jenkins successfully masks the token, logs into the provider, and executes npx --yes renovate your-repo/target.
-4. Refresh the Jenkins page to confirm that build #2 triggers automatically based on your configured schedule.
+### Step 0: Generate the Jenkinsfile
 
-*Note: The trigger comes from the schedule you chose in `ruckus renovate init` (default: every day at 23:59, Asia/Jakarta). To change it later, edit the `cron(...)` line in `Jenkinsfile.renovate` on the development branch.*
+```
+ruckus renovate init       # repository, token, PR/automerge settings and the schedule
+ruckus renovate automate   # opens a PR from chore/jenkins-renovate into your dev branch
+```
 
-*The Renovate settings are embedded in the Jenkinsfile's `environment` block, so no `renovate.json` is needed in the repository. The target branch is fixed in the Jenkinsfile when `automate` runs; if the development branch is renamed, update `RENOVATE_BASE_BRANCH_PATTERNS` (and `RENOVATE_BASE_BRANCHES`) there. Both names are sent so older and newer Renovate versions understand the setting.*
+- To change the schedule or settings later, run `ruckus renovate init`, then `ruckus renovate automate` again. It asks before overwriting the existing Jenkinsfile and branch, and does nothing if the file is already up to date.
+- The Jenkinsfile targets the same development branch that `ruckus renovate check` uses.
+
+### Step 1: Install Node.js 24 in Jenkins
+
+Renovate needs Node.js 24 or newer. The Jenkinsfile requests it with `tools { nodejs 'nodejs24' }`.
+
+1. Manage Jenkins > Plugins: install the **NodeJS** plugin.
+2. Manage Jenkins > Tools > NodeJS installations > Add NodeJS.
+3. Set Name to exactly `nodejs24`, tick Install automatically, and choose a Node.js 24.x version.
+4. Save.
+
+To use another tool name, edit the `tools` line in `Jenkinsfile.renovate` (or change `JENKINS_NODEJS_TOOL` in `src/core/automate/index.ts` and run `automate` again).
+
+### Step 2: Add the Renovate token to Jenkins
+
+1. Manage Jenkins > Credentials > System > Global credentials (unrestricted) > Add Credentials.
+2. Kind: **Secret text**.
+3. Secret: a personal access token for the repository. It must be able to read and write code, create branches and pull/merge requests, and manage issues (the Dependency Dashboard is an issue). Typical scopes: GitHub `repo`; GitLab `api`; Gitea read/write for repository and issue.
+4. ID: exactly `renovate-token-id`.
+5. Create.
+
+### Step 3: Create the Pipeline job
+
+1. Dashboard > New Item. Enter a name (for example `renovate-pipeline`), choose **Pipeline**, click OK.
+2. Under Pipeline, set Definition to **Pipeline script from SCM** and SCM to **Git**.
+3. Repository URL: the target repository (for example `https://gitlab.com/group/project`). For a private repository, Jenkins needs a **clone credential**, see "Clone credential for private repositories" below. Without it the URL field shows `Failed to connect to repository ... HTTP Basic: Access denied`.
+4. Branches to build: `*/chore/jenkins-renovate` (so you can test before merging the PR).
+5. Script Path: exactly `Jenkinsfile.renovate`.
+6. Save.
+
+#### Clone credential for private repositories
+
+This is a second credential, separate from `renovate-token-id`: the Secret text credential from Step 2 cannot be selected in the job's Credentials dropdown, which only lists Username with password and SSH credentials.
+
+1. In your Git provider, create an access token that can read the repository (GitLab: `read_repository`; GitHub: `repo`; Gitea: read repository).
+2. In the job's Pipeline section, click **+ Add > Jenkins** next to Credentials.
+3. Kind: **Username with password**. Username: your provider username (for a GitLab project or group access token, any non-empty value such as `oauth2`). Password: the token.
+4. ID: for example `git-clone`. Click Add, then select it in the Credentials dropdown.
+5. The red error should disappear. If not, click out of the URL field and back in.
+
+### Step 4: Run it and verify
+
+1. Click **Build Now**. The first build is required: Jenkins only registers the cron trigger after it has read the Jenkinsfile once.
+2. Open the build and choose Console Output. A healthy run shows:
+   - `node --version` printing `v24.x`
+   - the Renovate version number (from `npx renovate --version`, for example `45.x.x`)
+   - Renovate cloning the repository and a final `renovate` run summary without `ERROR` lines
+3. Check your Git provider:
+   - Pull/merge requests from `renovate/*` branches, targeting the **development branch** (not `main`).
+   - A "Dependency Dashboard" issue.
+4. Check the trigger: the job page (or Configure > Triggers) should now show the schedule. The next build starts by itself at the scheduled time (default: every day at 23:59, Asia/Jakarta). The timezone is set inside the cron spec, so it does not depend on the Jenkins server's timezone.
+
+### Step 5: Merge the setup PR and switch the job to the dev branch
+
+1. Merge the PR opened by `ruckus renovate automate`.
+2. In the Jenkins job, Configure > Pipeline > Branches to build: change `*/chore/jenkins-renovate` to your development branch (for example `*/dev`) and save.
+
+The old branch is no longer needed after the merge.
+
+### Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---------|----------------------|
+| `Tool type "nodejs" does not have an install of "nodejs24" configured` | The NodeJS plugin or tool is missing, or the name differs. See Step 1. |
+| `Could not find credentials entry with ID 'renovate-token-id'` | See Step 2. The ID must match exactly and be a Secret text credential. |
+| `RegExp.escape is not a function` | Renovate is running on Node.js older than 24. Check that the log prints `node --version` as `v24.x`. |
+| `npx` or git cannot reach the network | The Jenkins agent needs outbound access to the npm registry and your Git host. |
+| `HTTP Basic: Access denied` on the Repository URL field | Private repository without a clone credential. See "Clone credential for private repositories". |
+| 401/403 from the provider | The token is expired or lacks scopes. Update the credential (Step 2). |
+| PRs target `main` | A `renovate.json` on `main` can override the target branch. Remove its `baseBranches` / `baseBranchPatterns` entry. |
+| No automatic builds | Run Build Now once. Also confirm the job reads the file that contains the `triggers` block. |
+| Changed the schedule in `init` | Run `ruckus renovate automate` again, merge the PR, and run the job once so Jenkins picks up the new trigger. |
+
+The target branch is fixed in the Jenkinsfile when `automate` runs. If the development branch is renamed, run `ruckus renovate automate` again (the Jenkinsfile sets both `RENOVATE_BASE_BRANCH_PATTERNS` and `RENOVATE_BASE_BRANCHES`, so older and newer Renovate versions understand it).
 
 ## Contributing to Ruckus
 

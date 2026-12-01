@@ -38,6 +38,6 @@
   "renovate": {
     "autoPr": true,
     "autoMerge": false,
-    "cron": "*/5 * * * *"
+    "cron": "30 * * * *"
   }
 }

@@ -362,15 +362,14 @@ export async function handleJenkins(): Promise<void> {
         const state = await checkIdempotency(provider, host, repoTarget, targetDev.name, headers);
         const jenkinsfileContent = generateJenkinsfile(provider, repoTarget, host, targetDev.name, settings);
 
-        if (state.fileExists && state.fileContent !== undefined && state.fileContent === jenkinsfileContent) {
-            logger.success(`'Jenkinsfile.renovate' on '${targetDev.name}' is already up to date with your current settings. Nothing to change.`);
-            console.log("To change the schedule or other settings, run 'ruckus renovate init' first, then run this command again.\n");
-            return;
-        }
+        const identical = state.fileExists && state.fileContent !== undefined && state.fileContent === jenkinsfileContent;
 
         if (state.fileExists || state.branchExists) {
             if (state.fileExists) {
                 logger.warning(`'Jenkinsfile.renovate' already exists on the '${targetDev.name}' branch.`);
+                if (identical) {
+                    console.log('   It already matches your current settings, so a new PR would contain no changes and the provider will probably refuse it.');
+                }
             }
             if (state.branchExists) {
                 logger.warning(`Branch '${WORKING_BRANCH}' already exists (any open PR/MR from it will be closed and replaced).`);
@@ -413,13 +412,19 @@ export async function handleJenkins(): Promise<void> {
         console.log('AUTOMATION SETUP COMPLETE');
         console.log(`Jenkins will run Renovate ${describeCron(settings.cron)} (${RENOVATE_TIMEZONE}) against '${targetDev.name}'.`);
         console.log('Renovate settings are embedded in the Jenkinsfile; no renovate.json is needed in the repository.\n');
-        console.log(`1. Review and merge the automated PR:\n    ${prUrl}\n`);
-        console.log(`2. Go to Jenkins Dashboard -> Manage Jenkins -> Tools -> NodeJS installations (needs the NodeJS plugin)`);
-        console.log(`   and add an installation named exactly: ${JENKINS_NODEJS_TOOL} (Node.js 24)`);
-        console.log('3. Go to Manage Jenkins -> Credentials');
-        console.log('4. Add a new "Secret text" credential with the ID: renovate-token-id');
-        console.log('5. Create a new "Pipeline from SCM" job pointing to Jenkinsfile.renovate\n');
-        console.log('6. Build once to trigger the automation\n');
+        console.log('NEXT STEPS (details: README > Jenkins Automation for Renovate)\n');
+        console.log('In Jenkins:');
+        console.log(`  1. Manage Jenkins -> Tools -> NodeJS installations: add a tool named exactly '${JENKINS_NODEJS_TOOL}' (Node.js 24; needs the NodeJS plugin)`);
+        console.log("  2. Manage Jenkins -> Credentials: add a 'Secret text' credential with the ID 'renovate-token-id' (your access token)");
+        console.log(`  3. New Item -> Pipeline -> 'Pipeline script from SCM' (Git). Branch: */${WORKING_BRANCH}, Script Path: Jenkinsfile.renovate`);
+        console.log("     Private repository? Add a separate 'Username with password' credential (your username + a token that can read the repository) and select it in the job's Credentials dropdown.");
+        console.log('  4. Click Build Now once. The cron trigger is only registered after the first build.');
+        console.log('\nTo verify the run:');
+        console.log("  - Console output shows 'node --version' as v24.x and no ERROR lines");
+        console.log(`  - '${targetDev.name}' receives Renovate PRs from 'renovate/*' branches (not main) and a Dependency Dashboard issue\n`);
+        console.log('When the test works:');
+        console.log(`  5. Merge the setup PR:\n     ${prUrl}`);
+        console.log(`  6. In the Jenkins job, change the branch from */${WORKING_BRANCH} to */${targetDev.name}\n`);
         
     } catch (error) {
         // If an explicit throw wasn't caught by handleError
