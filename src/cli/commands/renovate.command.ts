@@ -9,7 +9,7 @@ import { stripJsonComments } from '../../core/doctor';
 import { getSecureToken, saveSecureToken, validateToken } from '../../core/credentials';
 import { RENOVATE_PACKAGE, RENOVATE_TIMEZONE, buildRenovateEnv, loadRenovateSettings, nodeVersionError } from '../../core/renovate';
 import { DEFAULT_CRON, WEEKDAYS, cronError, dailyCron, describeCron, hourlyCron, parseTime, weeklyCron } from '../../core/renovate/cron';
-import { JENKINS_NODEJS_TOOL, WORKING_BRANCH, checkIdempotency, createBranch, createPullRequest, generateJenkinsfile, listRenovatePullRequests, pushFileViaAPI, resolveDevBranch, resolveRepoContext } from '../../core/automate';
+import { JENKINS_NODEJS_TOOL, WORKING_BRANCH, checkIdempotency, createBranch, createPullRequest, deleteBranch, generateJenkinsfile, listRenovatePullRequests, pushFileViaAPI, resolveDevBranch, resolveRepoContext } from '../../core/automate';
 
 export async function runRenovateCommand(args: string[]): Promise<void> {
     const subCommand = args[0];
@@ -359,16 +359,50 @@ export async function handleJenkins(): Promise<void> {
         logger.success(`Resolved target branch: ${targetDev.name} (SHA: ${targetDev.sha.substring(0, 7)})`);
 
         console.log(`\nRunning idempotency & conflict checks...`);
-        await checkIdempotency(provider, host, repoTarget, targetDev.name, headers);
-        logger.success(`Checks passed. Clean environment confirmed.`);
+        const state = await checkIdempotency(provider, host, repoTarget, targetDev.name, headers);
+        const jenkinsfileContent = generateJenkinsfile(provider, repoTarget, host, targetDev.name, settings);
+
+        if (state.fileExists && state.fileContent !== undefined && state.fileContent === jenkinsfileContent) {
+            logger.success(`'Jenkinsfile.renovate' on '${targetDev.name}' is already up to date with your current settings. Nothing to change.`);
+            console.log("To change the schedule or other settings, run 'ruckus renovate init' first, then run this command again.\n");
+            return;
+        }
+
+        if (state.fileExists || state.branchExists) {
+            if (state.fileExists) {
+                logger.warning(`'Jenkinsfile.renovate' already exists on the '${targetDev.name}' branch.`);
+            }
+            if (state.branchExists) {
+                logger.warning(`Branch '${WORKING_BRANCH}' already exists (any open PR/MR from it will be closed and replaced).`);
+            }
+            console.log(`   Tip: run 'ruckus renovate init' first if you want to change the schedule or other settings.`);
+            const answer = await prompts({
+                type: 'confirm',
+                name: 'overwrite',
+                message: state.fileExists
+                    ? `Overwrite the Jenkinsfile through a new pull request into '${targetDev.name}'?`
+                    : `Delete branch '${WORKING_BRANCH}' and recreate it with a new pull request?`,
+                initial: false
+            });
+            if (!answer.overwrite) {
+                console.log('Aborted. Nothing was changed.');
+                return;
+            }
+            if (state.branchExists) {
+                console.log(`\nDeleting existing branch '${WORKING_BRANCH}'...`);
+                await deleteBranch(provider, host, repoTarget, WORKING_BRANCH, headers);
+                logger.success('Old branch deleted.');
+            }
+        } else {
+            logger.success(`Checks passed. Clean environment confirmed.`);
+        }
 
         console.log(`\nCreating working branch '${WORKING_BRANCH}'...`);
         await createBranch(provider, host, repoTarget, targetDev.name, targetDev.sha, headers);
         logger.success(`Branch created successfully.`);
 
         console.log(`\nPushing Jenkinsfile.renovate to repository...`);
-        const jenkinsfileContent = generateJenkinsfile(provider, repoTarget, host, targetDev.name, settings);
-        await pushFileViaAPI(provider, host, repoTarget, jenkinsfileContent, headers);
+        await pushFileViaAPI(provider, host, repoTarget, jenkinsfileContent, headers, state.fileSha, state.fileExists);
         logger.success(`File pushed successfully.`);
 
         console.log(`\nOpening Pull Request...`);

@@ -220,7 +220,19 @@ export async function listRenovatePullRequests(provider: string, host: string, r
 // ==========================================
 // PHASE 2: Idempotency & Conflict Checks
 // ==========================================
-export async function checkIdempotency(provider: string, host: string, repoTarget: string, devBranch: string, headers: Record<string, string>) {
+export interface IdempotencyState {
+    /** The working branch (chore/jenkins-renovate) already exists */
+    branchExists: boolean;
+    /** Jenkinsfile.renovate already exists on the dev branch */
+    fileExists: boolean;
+    /** Blob sha of the existing file (GitHub/Gitea need it to update the file) */
+    fileSha?: string;
+    /** Decoded content of the existing file */
+    fileContent?: string;
+}
+
+/** Reports what already exists; the caller decides whether to ask the user to overwrite. */
+export async function checkIdempotency(provider: string, host: string, repoTarget: string, devBranch: string, headers: Record<string, string>): Promise<IdempotencyState> {
     const encodedRepo = encodeURIComponent(repoTarget);
     const encodedFile = encodeURIComponent(FILE_NAME);
     
@@ -239,16 +251,49 @@ export async function checkIdempotency(provider: string, host: string, repoTarge
         fileCheckUrl = `https://${host}/api/v4/projects/${encodedRepo}/repository/files/${encodedFile}?ref=${devBranch}`;
     }
 
+    const state: IdempotencyState = { branchExists: false, fileExists: false };
+
     // 1. Check if PR branch already exists
     const branchRes = await fetch(branchCheckUrl, { headers });
-    if (branchRes.ok) {
-        handleError(`Branch '${WORKING_BRANCH}' already exists. Please delete or merge it before running this command again.`);
-    }
+    state.branchExists = branchRes.ok;
 
     // 2. Check if Jenkinsfile already exists on the dev branch
     const fileRes = await fetch(fileCheckUrl, { headers });
     if (fileRes.ok) {
-        handleError(`'${FILE_NAME}' already exists on the '${devBranch}' branch. Automation setup is already complete.`);
+        state.fileExists = true;
+        try {
+            const data: any = await fileRes.json();
+            state.fileSha = data.blob_id ?? data.sha;
+            if (typeof data.content === 'string') {
+                state.fileContent = Buffer.from(data.content.replace(/\s/g, ''), 'base64').toString('utf-8');
+            }
+        } catch {
+            // Details are optional: the overwrite still works without them on GitLab
+        }
+    }
+
+    return state;
+}
+
+// ==========================================
+// Branch removal (used when the user agrees to overwrite)
+// ==========================================
+export async function deleteBranch(provider: string, host: string, repoTarget: string, branch: string, headers: Record<string, string>) {
+    const encodedRepo = encodeURIComponent(repoTarget);
+    let url = '';
+
+    if (provider === 'github') {
+        url = `https://api.github.com/repos/${repoTarget}/git/refs/heads/${branch}`;
+    } else if (provider === 'gitea') {
+        url = `https://${host}/api/v1/repos/${repoTarget}/branches/${branch}`;
+    } else if (provider === 'gitlab') {
+        url = `https://${host}/api/v4/projects/${encodedRepo}/repository/branches/${encodeURIComponent(branch)}`;
+    }
+
+    const response = await fetch(url, { method: 'DELETE', headers });
+    if (!response.ok && response.status !== 404) {
+        const err = await response.text();
+        handleError(`Failed to delete branch '${branch}'. Status: ${response.status}\nDetails: ${err}\nIt may be protected; delete it manually and run the command again.`);
     }
 }
 
@@ -318,14 +363,22 @@ ${envLines}
 }`;
 }
 
-export async function pushFileViaAPI(provider: string, host: string, repoTarget: string, content: string, headers: Record<string, string>) {
+export async function pushFileViaAPI(provider: string, host: string, repoTarget: string, content: string, headers: Record<string, string>, existingFileSha?: string, fileExists = false) {
     const encodedRepo = encodeURIComponent(repoTarget);
     const encodedFile = encodeURIComponent(FILE_NAME);
     const base64Content = Buffer.from(content).toString('base64');
     
     let url = '';
-    let method = provider === 'github' ? 'PUT' : 'POST';
-    let body: any = { content: base64Content, message: 'chore: add Jenkinsfile for Renovate automation' };
+    // Creating a file is PUT on GitHub and POST elsewhere; updating an existing file is PUT everywhere
+    let method = provider === 'github' || fileExists ? 'PUT' : 'POST';
+    let body: any = {
+        content: base64Content,
+        message: fileExists ? 'chore: update Jenkinsfile for Renovate automation' : 'chore: add Jenkinsfile for Renovate automation'
+    };
+    if (fileExists && provider !== 'gitlab') {
+        if (!existingFileSha) handleError(`Could not read the current sha of '${FILE_NAME}', so it cannot be updated.`);
+        body.sha = existingFileSha;
+    }
 
     if (provider === 'github') {
         url = `https://api.github.com/repos/${repoTarget}/contents/${FILE_NAME}`;
