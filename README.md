@@ -185,7 +185,7 @@ To use another tool name, edit the `tools` line in `Jenkinsfile.renovate` (or ch
 1. Dashboard > New Item. Enter a name (for example `renovate-pipeline`), choose **Pipeline**, click OK.
 2. Under Pipeline, set Definition to **Pipeline script from SCM** and SCM to **Git**.
 3. Repository URL: the target repository (for example `https://gitlab.com/group/project`). For a private repository, Jenkins needs a **clone credential**, see "Clone credential for private repositories" below. Without it the URL field shows `Failed to connect to repository ... HTTP Basic: Access denied`.
-4. Branches to build: `*/chore/jenkins-renovate` (so you can test before merging the PR).
+4. Branches to build: `*/dev` (or your preferred target branch).
 5. Script Path: exactly `Jenkinsfile.renovate`.
 6. Save.
 
