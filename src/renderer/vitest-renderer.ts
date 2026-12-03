@@ -5,6 +5,7 @@ import type {
   ModuleMockModel,
   TestFileModel,
   TestScenarioModel,
+  TestWrapperModel,
   UserActionModel,
 } from '../model/test-model.js';
 
@@ -14,19 +15,24 @@ const FRAMEWORK_MODULES = new Set([
   '@testing-library/user-event',
 ]);
 
+const USER_EVENT_ACTIONS = new Set<UserActionModel['kind']>(['click', 'type', 'clear', 'select']);
+
 function singleQuote(value: string): string {
   return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 }
 
 export function renderVitestFile(model: TestFileModel): string {
   const lines: string[] = [];
+  const hasWrappers = Boolean(model.wrappers && model.wrappers.length > 0);
 
   // 1. Runner & testing library imports (deduplicated)
   lines.push(...renderHeaderImports(model));
+  if (hasWrappers) {
+    lines.push(`import type { ReactElement } from 'react';`);
+  }
 
-  // 2. Component & mocked module imports
-  for (const imp of model.imports) {
-    if (FRAMEWORK_MODULES.has(imp.from)) continue;
+  // 2. Component, provider & mocked module imports (merged per module)
+  for (const imp of mergeImports(model.imports.filter((i) => !FRAMEWORK_MODULES.has(i.from)))) {
     lines.push(renderImportStatement(imp));
   }
 
@@ -41,20 +47,8 @@ export function renderVitestFile(model: TestFileModel): string {
   lines.push('');
   lines.push(`describe(${singleQuote(model.componentName)}, () => {`);
 
-  if (model.wrappers && model.wrappers.length > 0) {
-    lines.push('  function renderWithProviders(ui: React.ReactElement) {');
-    const hasQuery = model.wrappers.some((w) => w.kind === 'query-client');
-    const hasRouter = model.wrappers.some((w) => w.kind === 'memory-router');
-    if (hasQuery) {
-      lines.push(
-        '    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });'
-      );
-    }
-    let wrapped = '{ui}';
-    if (hasRouter) wrapped = `<MemoryRouter>${wrapped}</MemoryRouter>`;
-    if (hasQuery) wrapped = `<QueryClientProvider client={queryClient}>${wrapped}</QueryClientProvider>`;
-    lines.push(`    return render(${wrapped});`);
-    lines.push('  }');
+  if (hasWrappers) {
+    lines.push(...renderProviderHelper(model.wrappers!, Boolean(model.asyncRender)));
     lines.push('');
   }
 
@@ -69,13 +63,23 @@ export function renderVitestFile(model: TestFileModel): string {
   }
 
   // 5. Render each test scenario
-  const hasWrappers = Boolean(model.wrappers && model.wrappers.length > 0);
   model.scenarios.forEach((scenario, index) => {
-    lines.push(...renderScenario(model.componentName, scenario, hasWrappers));
+    lines.push(
+      ...renderScenario(model.componentName, scenario, hasWrappers, Boolean(model.asyncRender))
+    );
     if (index < model.scenarios.length - 1) {
       lines.push('');
     }
   });
+
+  // 6. Detected-but-not-generated scenarios stay visible to the reader
+  if (model.skipped && model.skipped.length > 0) {
+    lines.push('');
+    lines.push('  // Not generated (review and add manually if needed):');
+    for (const skip of model.skipped) {
+      lines.push(`  // - ${skip.title}: ${skip.reason}`);
+    }
+  }
 
   lines.push('});');
   lines.push('');
@@ -84,6 +88,23 @@ export function renderVitestFile(model: TestFileModel): string {
 }
 
 export const renderVitestTestFile = renderVitestFile;
+
+function mergeImports(imports: ImportModel[]): ImportModel[] {
+  const merged = new Map<string, { defaultImport?: string; named: string[] }>();
+  for (const imp of imports) {
+    const entry = merged.get(imp.from) ?? { named: [] };
+    if (imp.defaultImport && !entry.defaultImport) entry.defaultImport = imp.defaultImport;
+    for (const name of imp.named ?? []) {
+      if (!entry.named.includes(name)) entry.named.push(name);
+    }
+    merged.set(imp.from, entry);
+  }
+  return Array.from(merged.entries()).map(([from, entry]) => ({
+    from,
+    defaultImport: entry.defaultImport,
+    named: entry.named,
+  }));
+}
 
 function renderHeaderImports(model: TestFileModel): string[] {
   const vitestImports = new Set<string>(['describe', 'it', 'expect']);
@@ -125,9 +146,16 @@ function renderHeaderImports(model: TestFileModel): string[] {
     rtlImports.add('fireEvent');
   }
 
+  const needsWaitFor = model.scenarios.some((sc) =>
+    sc.assertions.some((a) => a.kind === 'async-called-times')
+  );
+  if (needsWaitFor) {
+    rtlImports.add('waitFor');
+  }
+
   const needsUserEvent =
     model.imports.some((imp) => imp.from === '@testing-library/user-event') ||
-    model.scenarios.some((sc) => sc.actions.some((a) => a.kind !== 'submit'));
+    model.scenarios.some((sc) => sc.actions.some((a) => USER_EVENT_ACTIONS.has(a.kind)));
 
   const header: string[] = [
     `import { ${Array.from(vitestImports).join(', ')} } from 'vitest';`,
@@ -153,25 +181,99 @@ function renderImportStatement(imp: ImportModel): string {
 }
 
 function renderModuleMock(mock: ModuleMockModel): string[] {
-  const lines: string[] = [`vi.mock(${singleQuote(mock.modulePath)}, () => ({`];
-  for (const exp of mock.namedExports) {
+  const lines: string[] = [];
+  if (mock.reason) {
+    lines.push(`// ${mock.reason}`);
+  }
+
+  const exportLines = mock.namedExports.map((exp) => {
     const fnInit = exp.defaultReturnExpression
       ? `vi.fn(() => (${exp.defaultReturnExpression}))`
       : 'vi.fn()';
-    lines.push(`  ${exp.name}: ${fnInit},`);
+    return `  ${exp.name}: ${fnInit},`;
+  });
+
+  if (mock.partial) {
+    const mod = singleQuote(mock.modulePath);
+    lines.push(`vi.mock(${mod}, async (importOriginal) => ({`);
+    lines.push(`  ...(await importOriginal<typeof import(${mod})>()),`);
+  } else {
+    lines.push(`vi.mock(${singleQuote(mock.modulePath)}, () => ({`);
   }
+  lines.push(...exportLines);
   lines.push('}));');
+  return lines;
+}
+
+function renderProviderHelper(wrappers: TestWrapperModel[], asyncRender: boolean): string[] {
+  const hasQuery = wrappers.some((w) => w.kind === 'query-client');
+  const memoryRouter = wrappers.find((w) => w.kind === 'memory-router');
+  const tanstackRouter = wrappers.find((w) => w.kind === 'tanstack-router');
+
+  const lines: string[] = [];
+  lines.push(
+    asyncRender
+      ? '  async function renderWithProviders(ui: ReactElement) {'
+      : '  function renderWithProviders(ui: ReactElement) {'
+  );
+
+  if (hasQuery) {
+    lines.push('    const queryClient = new QueryClient({');
+    lines.push('      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },');
+    lines.push('    });');
+  }
+
+  let tree = '{ui}';
+  const extras: string[] = [];
+
+  if (tanstackRouter) {
+    const entries = JSON.stringify(tanstackRouter.initialEntries ?? ['/']);
+    lines.push('    const rootRoute = createRootRoute();');
+    lines.push('    const routeTree = rootRoute.addChildren([');
+    lines.push(
+      "      createRoute({ getParentRoute: () => rootRoute, path: '/', component: () => ui }),"
+    );
+    lines.push(
+      "      createRoute({ getParentRoute: () => rootRoute, path: '$', component: () => null }),"
+    );
+    lines.push('    ]);');
+    lines.push('    const router = createRouter({');
+    lines.push('      routeTree,');
+    lines.push(`      history: createMemoryHistory({ initialEntries: ${entries} }),`);
+    lines.push('    });');
+    lines.push('    await router.load();');
+    tree = '<RouterProvider router={router} />';
+    extras.push('router');
+  } else if (memoryRouter) {
+    const entries = JSON.stringify(memoryRouter.initialEntries ?? ['/']);
+    tree = `<MemoryRouter initialEntries={${entries}}>${tree}</MemoryRouter>`;
+  }
+
+  if (hasQuery) {
+    tree = `<QueryClientProvider client={queryClient}>${tree}</QueryClientProvider>`;
+    extras.push('queryClient');
+  }
+
+  if (extras.length > 0) {
+    lines.push(`    const result = render(${tree});`);
+    lines.push(`    return { ...result, ${extras.join(', ')} };`);
+  } else {
+    lines.push(`    return render(${tree});`);
+  }
+  lines.push('  }');
   return lines;
 }
 
 function renderScenario(
   componentName: string,
   scenario: TestScenarioModel,
-  useProviderWrapper = false
+  useProviderWrapper = false,
+  asyncRender = false
 ): string[] {
-    const isAsync =
+  const isAsync =
+    asyncRender ||
     scenario.actions.length > 0 ||
-    scenario.assertions.some((a) => a.kind === 'async-visible-text');
+    scenario.assertions.some((a) => a.kind.startsWith('async-'));
 
   const asyncPrefix = isAsync ? 'async ' : '';
   const lines: string[] = [`  it(${singleQuote(scenario.title)}, ${asyncPrefix}() => {`];
@@ -200,7 +302,7 @@ function renderScenario(
   }
 
   // Arrange: userEvent instance if interactive actions exist
-  const needsUserEvent = scenario.actions.some((a) => a.kind !== 'submit');
+  const needsUserEvent = scenario.actions.some((a) => USER_EVENT_ACTIONS.has(a.kind));
   if (needsUserEvent) {
     lines.push('    const user = userEvent.setup();');
   }
@@ -211,7 +313,8 @@ function renderScenario(
     .join(' ');
   const jsxTag = jsxProps.length > 0 ? `<${componentName} ${jsxProps} />` : `<${componentName} />`;
   const renderFn = useProviderWrapper ? 'renderWithProviders' : 'render';
-  lines.push(`    ${renderFn}(${jsxTag});`);
+  const awaitPrefix = useProviderWrapper && asyncRender ? 'await ' : '';
+  lines.push(`    ${awaitPrefix}${renderFn}(${jsxTag});`);
 
   // Act: user interactions
   if (scenario.actions.length > 0) {
@@ -234,15 +337,20 @@ function renderScenario(
 }
 
 function renderMockOverride(override: MockBehaviorOverride): string {
+  const target = `vi.mocked(${override.exportName})`;
   switch (override.behavior) {
     case 'pending':
-      return `vi.mocked(${override.exportName}).mockReturnValue(new Promise(() => {}));`;
+      return `${target}.mockReturnValue(new Promise(() => {}));`;
     case 'resolve':
-      return `vi.mocked(${override.exportName}).mockResolvedValue(${override.valueExpression ?? 'undefined'});`;
+      return `${target}.mockResolvedValue(${override.valueExpression ?? 'undefined'});`;
     case 'reject':
-      return `vi.mocked(${override.exportName}).mockRejectedValue(${override.valueExpression ?? 'new Error("Request failed")'});`;
+      return `${target}.mockRejectedValue(${override.valueExpression ?? 'new Error("Request failed")'});`;
+    case 'reject-once':
+      return `${target}.mockRejectedValueOnce(${override.valueExpression ?? 'new Error("Request failed")'});`;
     case 'return':
-      return `vi.mocked(${override.exportName}).mockReturnValue(${override.valueExpression ?? 'undefined'});`;
+      return `${target}.mockReturnValue(${override.valueExpression ?? 'undefined'});`;
+    default:
+      throw new Error(`Unsupported mock behavior: ${String(override.behavior)}`);
   }
 }
 
@@ -260,6 +368,10 @@ function renderAction(action: UserActionModel): string {
       return `await user.selectOptions(${queryExpr}, ${JSON.stringify(action.value ?? '')});`;
     case 'submit':
       return `fireEvent.submit(${queryExpr});`;
+    case 'wait-text':
+      return `await screen.findByText(${JSON.stringify(action.targetQuery)});`;
+    default:
+      throw new Error(`Unsupported action kind: ${String(action.kind)}`);
   }
 }
 
@@ -286,12 +398,16 @@ function renderAssertion(assertion: AssertionModel): string {
       return `expect(screen.getByText(${target})).toBeInTheDocument();`;
     case 'visible-heading':
       return `expect(screen.getByRole('heading', { name: ${target} })).toBeInTheDocument();`;
+    case 'async-visible-heading':
+      return `expect(await screen.findByRole('heading', { name: ${target} })).toBeInTheDocument();`;
     case 'absent-text':
       return `expect(screen.queryByText(${target})).not.toBeInTheDocument();`;
     case 'async-visible-text':
       return `expect(await screen.findByText(${target})).toBeInTheDocument();`;
     case 'called':
       return `expect(${assertion.target}).toHaveBeenCalledTimes(1);`;
+    case 'async-called-times':
+      return `await waitFor(() => expect(${assertion.target}).toHaveBeenCalledTimes(${assertion.count ?? 1}));`;
     case 'called-with':
       return `expect(${assertion.target}).toHaveBeenCalledWith(${(assertion.expectedArgs ?? []).join(', ')});`;
     case 'disabled':
@@ -300,5 +416,7 @@ function renderAssertion(assertion: AssertionModel): string {
       return `expect(screen.getByRole('button', { name: ${target} })).toBeEnabled();`;
     case 'item-count':
       return `expect(screen.getAllByRole('listitem')).toHaveLength(${assertion.count ?? 0});`;
+    default:
+      throw new Error(`Unsupported assertion kind: ${String(assertion.kind)}`);
   }
 }

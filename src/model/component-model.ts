@@ -32,6 +32,8 @@ export interface ElementModel {
   hasDisabledAttr?: boolean;
   disabledProp?: string;
   disabledState?: string;
+  /** Source condition the element renders under (e.g. "isError", "!(isOpen)", "each of items"). */
+  visibleWhen?: string;
 }
 
 export interface StateModel {
@@ -55,6 +57,8 @@ export interface AsyncFlowModel {
   loadingText?: string;
   errorText?: string;
   successPropOrState?: string;
+  /** Named handler that starts the flow (e.g. "handleSave"); undefined for mount effects. */
+  handlerName?: string;
 }
 
 export interface InteractionModel {
@@ -62,6 +66,9 @@ export interface InteractionModel {
   elementTag: string;
   elementText?: string;
   handlerProp?: string;
+  /** Local handler identifier (e.g. "handleSave") when the handler is a named function. */
+  handlerName?: string;
+  visibleWhen?: string;
 }
 
 export interface ConditionModel {
@@ -76,6 +83,8 @@ export interface DependencyModel {
   source: string;
   specifiers: string[];
   supportedInBasic: boolean;
+  /** Resolved to a project file (relative import or tsconfig alias), not a package. */
+  local?: boolean;
 }
 
 export interface ComponentModel {
@@ -210,4 +219,22 @@ export interface HookBindingModel {
   destructuredProps?: string[]; // e.g., ["login", "requireMfa", "status"]
   loadingText?: string; // e.g., "Signing in..."
   errorText?: string; // e.g., "Failed to login. Please check your credentials."
+  retryText?: string; // accessible name of a button that calls refetch(), e.g. "Retry"
+  /** Integration-mode analysis: what sits behind this hook and how it can be tested for real. */
+  integration?: HookIntegrationModel;
+}
+
+export interface NetworkBoundaryModel {
+  exportName: string;
+  moduleFile: string; // absolute path
+  evidence: string;
+}
+
+export interface HookIntegrationModel {
+  /** Project file the hook was resolved to (undefined for package hooks). */
+  moduleFile?: string;
+  moduleKind: 'server-state' | 'zustand-store' | 'context' | 'package' | 'unknown';
+  networkBoundaries: NetworkBoundaryModel[];
+  storeResetExport?: string;
+  unresolvedReason?: string;
 }

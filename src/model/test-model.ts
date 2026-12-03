@@ -18,7 +18,8 @@ export interface GeneratedPropValue {
 }
 
 export interface UserActionModel {
-  kind: 'click' | 'type' | 'clear' | 'select' | 'submit';
+  /** 'wait-text' awaits a visible text before the next action (e.g. an error before Retry). */
+  kind: 'click' | 'type' | 'clear' | 'select' | 'submit' | 'wait-text';
   targetQuery: string;
   queryBy?: 'role' | 'label' | 'placeholder' | 'text';
   value?: string;
@@ -34,7 +35,9 @@ export interface AssertionModel {
     | 'called-with'
     | 'disabled'
     | 'enabled'
-    | 'item-count';
+    | 'item-count'
+    | 'async-visible-heading'
+    | 'async-called-times';
   target: string;
   expectedArgs?: string[];
   count?: number;
@@ -59,10 +62,18 @@ export interface TestFileModel {
   diagnostics: Diagnostic[];
   moduleMocks: ModuleMockModel[];
   wrappers?: TestWrapperModel[];
+  /** Integration mode: the provider helper is async and every render is awaited. */
+  asyncRender?: boolean;
+  /** Scenarios that were detected but deliberately not generated, with the reason. */
+  skipped?: SkippedScenarioModel[];
 }
 
 export interface ModuleMockModel {
   modulePath: string;
+  /** Keep the real module and replace only the listed exports (vi.mock + importOriginal). */
+  partial?: boolean;
+  /** Comment rendered above the vi.mock call explaining why this boundary is mocked. */
+  reason?: string;
   namedExports: Array<{
     name: string;
     kind: 'fn' | 'async-fn' | 'hook';
@@ -72,11 +83,16 @@ export interface ModuleMockModel {
 
 export interface MockBehaviorOverride {
   exportName: string;
-  behavior: 'pending' | 'resolve' | 'reject' | 'return';
+  behavior: 'pending' | 'resolve' | 'reject' | 'reject-once' | 'return';
   valueExpression?: string;
 }
 
 export interface TestWrapperModel {
-  kind: 'query-client' | 'memory-router';
+  kind: 'query-client' | 'memory-router' | 'tanstack-router';
   initialEntries?: string[];
+}
+
+export interface SkippedScenarioModel {
+  title: string;
+  reason: string;
 }

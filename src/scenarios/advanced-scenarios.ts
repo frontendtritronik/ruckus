@@ -1,102 +1,127 @@
-import type {
-  ComponentModel,
-  HookBindingModel,
-  PropModel,
-  TestType,
-} from '../model/component-model.js';
+import type { ComponentModel, HookBindingModel } from '../model/component-model.js';
 import type { Diagnostic } from '../model/diagnostic.js';
 import type {
-  AssertionModel,
-  GeneratedPropValue,
   ImportModel,
   ModuleMockModel,
   SetupModel,
   TestFileModel,
   TestScenarioModel,
-  TestWrapperModel,
-  UserActionModel,
 } from '../model/test-model.js';
+import {
+  addAsyncFlowScenarios,
+  addIntermediateCoreScenarios,
+  buildRequiredPropsAndArrangement,
+} from './intermediate-scenarios.js';
+import { buildSubmitActions } from './shared.js';
+import { rebaseModuleSpecifier } from '../renderer/import-path.js';
 
 export interface AdvancedScenarioPlanResult {
   testFileModel: TestFileModel | null;
   diagnostics: Diagnostic[];
 }
 
+type MockExport = ModuleMockModel['namedExports'][number];
+
+/**
+ * Advanced `--type unit` strategy: everything Intermediate generates, plus connected-component
+ * scenarios. Router, query, mutation, store and session hooks are mocked with controlled
+ * return values; plain service functions used by async handlers are mocked as in
+ * Intermediate. Integration planning lives in advanced-integration-scenarios.ts.
+ */
 export function planAdvancedScenarios(
   component: ComponentModel,
   componentImportPath: string,
-  testType: TestType = 'unit'
+  testFilePath?: string
 ): AdvancedScenarioPlanResult {
-  const blockingErrors = component.diagnostics.filter((d) => d.severity === 'error');
-  if (blockingErrors.length > 0) {
+  if (component.diagnostics.some((d) => d.severity === 'error')) {
     return { testFileModel: null, diagnostics: component.diagnostics };
   }
 
+  const hookBindings = component.hookBindings ?? [];
+  const hookNames = new Set(hookBindings.map((b) => b.hookName));
+
+  // 1. Mocks -----------------------------------------------------------------
+  const mocksByModule = new Map<string, MockExport[]>();
+  const addMock = (modulePath: string, exp: MockExport): void => {
+    const list = mocksByModule.get(modulePath) ?? [];
+    if (!list.some((e) => e.name === exp.name)) list.push(exp);
+    mocksByModule.set(modulePath, list);
+  };
+
+  for (const binding of hookBindings) {
+    if (binding.source === 'react') continue;
+    addMock(binding.source, {
+      name: binding.hookName,
+      kind: 'hook',
+      defaultReturnExpression: buildDefaultHookReturn(binding),
+    });
+  }
+
+  // Service functions awaited by handlers/effects (not hooks): Intermediate-style async flows
+  const serviceFlows = component.asyncFlows.filter(
+    (f) =>
+      f.sourceDependency &&
+      !hookNames.has(f.sourceDependency) &&
+      !/^use[A-Z]/.test(f.sourceDependency)
+  );
+  const mockedServiceFlows = serviceFlows.filter((flow) => {
+    const dep = component.dependencies.find(
+      (d) => d.local && d.specifiers.includes(flow.sourceDependency!)
+    );
+    if (!dep) return false;
+    addMock(dep.source, { name: flow.sourceDependency!, kind: 'async-fn' });
+    return true;
+  });
+
+  const moduleMocks: ModuleMockModel[] = [];
   const imports: ImportModel[] = [
     component.exportKind === 'default'
       ? { from: componentImportPath, defaultImport: component.name }
       : { from: componentImportPath, named: [component.name] },
   ];
+  const setup: SetupModel[] = [];
 
-  const moduleMocks: ModuleMockModel[] = [];
-  const wrappers: TestWrapperModel[] = [];
-  const hookBindings = component.hookBindings ?? [];
-  const providerReqs = component.providerRequirements ?? [];
-
-  // 1. Plan provider wrappers for integration mode
-  if (testType === 'integration') {
-    if (providerReqs.some((p) => p.kind === 'query-client')) {
-      wrappers.push({ kind: 'query-client' });
-      imports.push({
-        from: '@tanstack/react-query',
-        named: ['QueryClient', 'QueryClientProvider'],
-      });
-    }
-    if (providerReqs.some((p) => p.sourcePackage === 'react-router-dom')) {
-      wrappers.push({ kind: 'memory-router', initialEntries: ['/'] });
-      imports.push({ from: 'react-router-dom', named: ['MemoryRouter'] });
-    }
+  for (const [modulePath, namedExports] of mocksByModule.entries()) {
+    const importedFromModule =
+      component.dependencies.find((d) => d.source === modulePath)?.specifiers ?? [];
+    // Keep the real module when the component also uses exports that are not mocked
+    const keepsOtherExports = importedFromModule.some(
+      (s) => !namedExports.some((e) => e.name === s)
+    );
+    // vi.mock resolves relative to the test file, which may live elsewhere (--output)
+    const fromTest = testFilePath
+      ? rebaseModuleSpecifier(modulePath, component.sourcePath, testFilePath)
+      : modulePath;
+    moduleMocks.push({ modulePath: fromTest, namedExports, partial: keepsOtherExports || undefined });
+    imports.push({ from: fromTest, named: namedExports.map((e) => e.name) });
   }
 
-  // 2. Plan module mocks for hooks (router, query, mutation, session/store)
-  const mockedByModule = new Map<string, ModuleMockModel['namedExports']>();
-
-  for (const binding of hookBindings) {
-    if (binding.source === 'react') continue;
-    const list = mockedByModule.get(binding.source) ?? [];
-    if (!list.some((e) => e.name === binding.hookName)) {
-      list.push({
-        name: binding.hookName,
-        kind: 'hook',
-        defaultReturnExpression: buildDefaultHookReturn(binding),
-      });
-      mockedByModule.set(binding.source, list);
+  if (moduleMocks.length > 0) {
+    setup.push({ statement: 'vi.clearAllMocks();' });
+    // Per-test overrides must not leak: restore every mock to its default before each test
+    for (const mock of moduleMocks) {
+      for (const exp of mock.namedExports) {
+        setup.push({
+          statement: exp.defaultReturnExpression
+            ? `vi.mocked(${exp.name}).mockReturnValue((${exp.defaultReturnExpression}) as any);`
+            : `vi.mocked(${exp.name}).mockReset();`,
+        });
+      }
     }
   }
 
-  for (const [modulePath, namedExports] of mockedByModule.entries()) {
-    moduleMocks.push({ modulePath, namedExports });
-    imports.push({
-      from: modulePath,
-      named: namedExports.map((e) => e.name),
-    });
-  }
-
-  const setup: SetupModel[] =
-    moduleMocks.length > 0 ? [{ statement: 'vi.clearAllMocks();' }] : [];
-
+  // 2. Scenarios ---------------------------------------------------------------
   const scenarios: TestScenarioModel[] = [];
-
-  // 3. Baseline render scenario
-  addBaselineRenderScenario(component, scenarios);
-
-  // 4. Mutation & Query hook state scenarios (loading, error, form submit)
+  addBaselineHeadingScenario(component, scenarios);
+  addIntermediateCoreScenarios(component, scenarios);
   addMutationScenarios(component, hookBindings, scenarios);
   addQueryScenarios(component, hookBindings, scenarios);
+  if (mockedServiceFlows.length > 0) {
+    addAsyncFlowScenarios({ ...component, asyncFlows: mockedServiceFlows }, moduleMocks, scenarios);
+  }
 
-  // 5. Fallback smoke test if no scenarios were produced
   if (scenarios.length === 0) {
-    const base = buildRequiredProps(component.props);
+    const base = buildRequiredPropsAndArrangement(component.props);
     scenarios.push({
       title: `renders ${component.name} without crashing`,
       props: base.props,
@@ -110,26 +135,30 @@ export function planAdvancedScenarios(
     testFileModel: {
       componentName: component.name,
       componentImportPath,
-      testType,
+      testType: 'unit',
       imports,
       setup,
       scenarios,
       diagnostics: component.diagnostics,
       moduleMocks,
-      wrappers: wrappers.length > 0 ? wrappers : undefined,
     },
     diagnostics: component.diagnostics,
   };
 }
+
+const MUTATION_DEFAULT =
+  '{ mutate: vi.fn(), mutateAsync: vi.fn(), reset: vi.fn(), isPending: false, isError: false, error: null }';
+const QUERY_DEFAULT =
+  '{ data: [], isLoading: false, isError: false, error: null, refetch: vi.fn() }';
 
 function buildDefaultHookReturn(binding: HookBindingModel): string {
   switch (binding.kind) {
     case 'router':
       return 'vi.fn()';
     case 'mutation':
-      return '{ mutate: vi.fn(), mutateAsync: vi.fn(), reset: vi.fn(), isPending: false, isError: false, error: null }';
+      return MUTATION_DEFAULT;
     case 'query':
-      return '{ data: [], isLoading: false, isError: false, error: null, refetch: vi.fn() }';
+      return QUERY_DEFAULT;
     case 'i18n':
       return '{ t: (key: string) => key }';
     case 'session':
@@ -147,20 +176,22 @@ function buildDefaultHookReturn(binding: HookBindingModel): string {
   }
 }
 
-function addBaselineRenderScenario(
+function addBaselineHeadingScenario(
   component: ComponentModel,
   scenarios: TestScenarioModel[]
 ): void {
-  const heading = component.elements.find((el) => el.role === 'heading' && el.textContent);
+  const heading = component.elements.find(
+    (el) => el.role === 'heading' && el.textContent && !el.boundProp && !el.boundState
+  );
   if (!heading?.textContent) return;
 
-  const base = buildRequiredProps(component.props);
+  const base = buildRequiredPropsAndArrangement(component.props);
   scenarios.push({
     title: `renders ${heading.textContent} heading`,
     props: base.props,
     arrangement: base.arrangement,
     actions: [],
-    assertions: [{ kind: 'visible-heading', target: heading.textContent }], // <-- change from 'visible-text'
+    assertions: [{ kind: 'visible-heading', target: heading.textContent }],
   });
 }
 
@@ -171,14 +202,10 @@ function addMutationScenarios(
 ): void {
   const mutationHook = hookBindings.find((b) => b.kind === 'mutation');
   if (!mutationHook) return;
+  const base = buildRequiredPropsAndArrangement(component.props);
+  const mutationState = (fields: string): string =>
+    `{ mutate: vi.fn(), mutateAsync: vi.fn(), reset: vi.fn(), ${fields} } as any`;
 
-  const base = buildRequiredProps(component.props);
-  const textInputs = component.elements.filter((el) => el.role === 'textbox');
-  const submitButton = component.elements.find(
-    (el) => el.role === 'button' && el.inputType === 'submit'
-  );
-
-  // Scenario A: Pending / Loading state
   if (mutationHook.loadingText) {
     scenarios.push({
       title: `shows loading state while ${mutationHook.hookName} is pending`,
@@ -188,8 +215,7 @@ function addMutationScenarios(
         {
           exportName: mutationHook.hookName,
           behavior: 'return',
-          valueExpression:
-            '{ mutate: vi.fn(), mutateAsync: vi.fn(), reset: vi.fn(), isPending: true, isError: false, error: null } as any',
+          valueExpression: mutationState('isPending: true, isError: false, error: null'),
         },
       ],
       actions: [],
@@ -197,7 +223,6 @@ function addMutationScenarios(
     });
   }
 
-  // Scenario B: Error state
   if (mutationHook.errorText) {
     scenarios.push({
       title: `displays error message when ${mutationHook.hookName} fails`,
@@ -207,8 +232,9 @@ function addMutationScenarios(
         {
           exportName: mutationHook.hookName,
           behavior: 'return',
-          valueExpression:
-            '{ mutate: vi.fn(), mutateAsync: vi.fn(), reset: vi.fn(), isPending: false, isError: true, error: new Error("Request failed") } as any',
+          valueExpression: mutationState(
+            'isPending: false, isError: true, error: new Error("Request failed")'
+          ),
         },
       ],
       actions: [],
@@ -216,53 +242,22 @@ function addMutationScenarios(
     });
   }
 
-  // Scenario C: Form submission invokes mutate
-  if (textInputs.length > 0 && submitButton) {
-    const actions: UserActionModel[] = [];
-    for (const input of textInputs) {
-      const target = input.labelText ?? input.placeholder;
-      if (!target) continue;
-      const sampleValue =
-        input.inputType === 'email'
-          ? 'user@example.com'
-          : input.inputType === 'password'
-            ? 'secret123'
-            : '123456';
-
-      actions.push({
-        kind: 'type',
-        targetQuery: target,
-        queryBy: input.labelText ? 'label' : 'placeholder',
-        value: sampleValue,
-      });
-    }
-
-    const submitLabel = submitButton.textContent ?? 'Submit';
-    actions.push({
-      kind: 'click',
-      targetQuery: submitLabel,
-      queryBy: 'role',
-    });
-
-    const assertions: AssertionModel[] = [{ kind: 'called', target: 'mockMutate' }];
-
+  const actions = buildSubmitActions(component.elements);
+  if (actions) {
     scenarios.push({
       title: `submits form and invokes ${mutationHook.hookName}`,
       props: base.props,
-      arrangement: [
-        ...base.arrangement,
-        { statement: 'const mockMutate = vi.fn();' },
-      ],
+      arrangement: [...base.arrangement, { statement: 'const mockMutate = vi.fn();' }],
       mockOverrides: [
         {
           exportName: mutationHook.hookName,
           behavior: 'return',
           valueExpression:
-            '{ mutate: mockMutate, mutateAsync: vi.fn(), reset: vi.fn(), isPending: false, isError: false, error: null } as any',
+            '{ mutate: mockMutate, mutateAsync: mockMutate, reset: vi.fn(), isPending: false, isError: false, error: null } as any',
         },
       ],
       actions,
-      assertions,
+      assertions: [{ kind: 'called', target: 'mockMutate' }],
     });
   }
 }
@@ -274,8 +269,7 @@ function addQueryScenarios(
 ): void {
   const queryHook = hookBindings.find((b) => b.kind === 'query');
   if (!queryHook) return;
-
-  const base = buildRequiredProps(component.props);
+  const base = buildRequiredPropsAndArrangement(component.props);
 
   if (queryHook.loadingText) {
     scenarios.push({
@@ -311,36 +305,24 @@ function addQueryScenarios(
       actions: [],
       assertions: [{ kind: 'visible-text', target: queryHook.errorText }],
     });
-  }
-}
 
-function buildRequiredProps(props: PropModel[]): {
-  props: GeneratedPropValue[];
-  arrangement: SetupModel[];
-} {
-  const generated: GeneratedPropValue[] = [];
-  const arrangement: SetupModel[] = [];
-
-  for (const prop of props) {
-    if (!prop.required) continue;
-
-    if (prop.kind === 'function') {
-      arrangement.push({ statement: `const ${prop.name} = vi.fn();` });
-      generated.push({ name: prop.name, expression: prop.name, isMockFn: true });
-    } else if (prop.kind === 'union' && prop.unionLiterals?.[0]) {
-      generated.push({ name: prop.name, expression: JSON.stringify(prop.unionLiterals[0]) });
-    } else if (prop.type === 'number') {
-      generated.push({ name: prop.name, expression: '1' });
-    } else if (prop.type === 'boolean') {
-      generated.push({ name: prop.name, expression: 'true' });
-    } else if (prop.kind === 'array') {
-      generated.push({ name: prop.name, expression: '[]' });
-    } else if (prop.kind === 'object') {
-      generated.push({ name: prop.name, expression: '{}' });
-    } else {
-      generated.push({ name: prop.name, expression: JSON.stringify(`test-${prop.name}`) });
+    // Given a query error → the error UI is shown → the user selects retry → refetch is called
+    if (queryHook.retryText) {
+      scenarios.push({
+        title: `calls refetch when "${queryHook.retryText}" is clicked after ${queryHook.hookName} fails`,
+        props: base.props,
+        arrangement: [...base.arrangement, { statement: 'const mockRefetch = vi.fn();' }],
+        mockOverrides: [
+          {
+            exportName: queryHook.hookName,
+            behavior: 'return',
+            valueExpression:
+              '{ data: undefined, isLoading: false, isError: true, error: new Error("Failed"), refetch: mockRefetch } as any',
+          },
+        ],
+        actions: [{ kind: 'click', targetQuery: queryHook.retryText, queryBy: 'role' }],
+        assertions: [{ kind: 'called', target: 'mockRefetch' }],
+      });
     }
   }
-
-  return { props: generated, arrangement };
 }
