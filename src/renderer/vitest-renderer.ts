@@ -27,8 +27,13 @@ export function renderVitestFile(model: TestFileModel): string {
 
   // 1. Runner & testing library imports (deduplicated)
   lines.push(...renderHeaderImports(model));
+  const hasFormProvider = Boolean(model.wrappers?.some((w) => w.kind === 'form-provider'));
   if (hasWrappers) {
-    lines.push(`import type { ReactElement } from 'react';`);
+    lines.push(
+      hasFormProvider
+        ? `import type { ReactElement, ReactNode } from 'react';`
+        : `import type { ReactElement } from 'react';`
+    );
   }
 
   // 2. Component, provider & mocked module imports (merged per module)
@@ -46,6 +51,15 @@ export function renderVitestFile(model: TestFileModel): string {
 
   lines.push('');
   lines.push(`describe(${singleQuote(model.componentName)}, () => {`);
+
+  if (hasFormProvider) {
+    // useForm() must run inside a component, so the form gets a small host
+    lines.push('  function FormHost({ children }: { children: ReactNode }) {');
+    lines.push('    const methods = useForm();');
+    lines.push('    return <FormProvider {...methods}>{children}</FormProvider>;');
+    lines.push('  }');
+    lines.push('');
+  }
 
   if (hasWrappers) {
     lines.push(...renderProviderHelper(model.wrappers!, Boolean(model.asyncRender)));
@@ -209,6 +223,7 @@ function renderProviderHelper(wrappers: TestWrapperModel[], asyncRender: boolean
   const hasQuery = wrappers.some((w) => w.kind === 'query-client');
   const memoryRouter = wrappers.find((w) => w.kind === 'memory-router');
   const tanstackRouter = wrappers.find((w) => w.kind === 'tanstack-router');
+  const custom = wrappers.filter((w) => w.kind === 'custom');
 
   const lines: string[] = [];
   lines.push(
@@ -223,7 +238,26 @@ function renderProviderHelper(wrappers: TestWrapperModel[], asyncRender: boolean
     lines.push('    });');
   }
 
-  let tree = '{ui}';
+  // Declared providers (ruckus.json testProviders): setup first, then wrap the component
+  // innermost so they can use the router and query client above them.
+  let ui = 'ui';
+  for (const w of custom) {
+    if (w.setup && w.setup.length > 0) {
+      lines.push(`    // ${w.name}`);
+      for (const statement of w.setup) lines.push(`    ${statement}`);
+    }
+  }
+  const customWraps = custom.filter((w) => w.wrap);
+  const hasForm = wrappers.some((w) => w.kind === 'form-provider');
+  if (customWraps.length > 0 || hasForm) {
+    // FormHost sits closest to the component; declared providers wrap it
+    let inner = hasForm ? '<FormHost>{ui}</FormHost>' : '{ui}';
+    for (const w of [...customWraps].reverse()) inner = w.wrap!.replace('{children}', inner);
+    lines.push(`    const wrapped = ${inner};`);
+    ui = 'wrapped';
+  }
+
+  let tree = `{${ui}}`;
   const extras: string[] = [];
 
   if (tanstackRouter) {
@@ -231,7 +265,7 @@ function renderProviderHelper(wrappers: TestWrapperModel[], asyncRender: boolean
     lines.push('    const rootRoute = createRootRoute();');
     lines.push('    const routeTree = rootRoute.addChildren([');
     lines.push(
-      "      createRoute({ getParentRoute: () => rootRoute, path: '/', component: () => ui }),"
+      `      createRoute({ getParentRoute: () => rootRoute, path: '/', component: () => ${ui} }),`
     );
     lines.push(
       "      createRoute({ getParentRoute: () => rootRoute, path: '$', component: () => null }),"
@@ -253,6 +287,9 @@ function renderProviderHelper(wrappers: TestWrapperModel[], asyncRender: boolean
     tree = `<QueryClientProvider client={queryClient}>${tree}</QueryClientProvider>`;
     extras.push('queryClient');
   }
+
+  // Only declared providers: render the expression itself, not a `{wrapped}` JSX child
+  if (tree === `{${ui}}`) tree = ui;
 
   if (extras.length > 0) {
     lines.push(`    const result = render(${tree});`);

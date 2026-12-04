@@ -6,6 +6,7 @@ import type {
   SetupModel,
   TestFileModel,
   TestScenarioModel,
+  TestWrapperModel,
 } from '../model/test-model.js';
 import {
   addAsyncFlowScenarios,
@@ -14,6 +15,7 @@ import {
 } from './intermediate-scenarios.js';
 import { buildSubmitActions } from './shared.js';
 import { rebaseModuleSpecifier } from '../renderer/import-path.js';
+import { unitDefaultFor } from '../config/test-providers.js';
 
 export interface AdvancedScenarioPlanResult {
   testFileModel: TestFileModel | null;
@@ -48,8 +50,26 @@ export function planAdvancedScenarios(
     mocksByModule.set(modulePath, list);
   };
 
+  // Hooks of declared providers (ruckus.json testProviders) are mocked with the declared
+  // default, including hooks called without assigning the result.
+  const diagnostics: Diagnostic[] = [...component.diagnostics];
+  for (const req of component.providerRequirements ?? []) {
+    if (req.kind !== 'custom' || !req.customProvider) continue;
+    for (const hook of req.hooksUsed) {
+      const declared = unitDefaultFor(req.customProvider, hook);
+      if (!declared) {
+        diagnostics.push({
+          code: 'TEST_PROVIDER_NO_UNIT_DEFAULT',
+          severity: 'warning',
+          message: `"${hook}" (provider "${req.customProvider.name}") is mocked to return {}; set "unitDefault" in ruckus.json testProviders to return a realistic value.`,
+        });
+      }
+      addMock(req.sourcePackage, { name: hook, kind: 'hook', defaultReturnExpression: declared ?? '{}' });
+    }
+  }
+
   for (const binding of hookBindings) {
-    if (binding.source === 'react') continue;
+    if (binding.source === 'react' || binding.kind === 'custom') continue;
     addMock(binding.source, {
       name: binding.hookName,
       kind: 'hook',
@@ -110,6 +130,14 @@ export function planAdvancedScenarios(
     }
   }
 
+  // Form context (react-hook-form) is local UI state, not an external dependency: the
+  // component is rendered inside a real <FormProvider> instead of mocking the hooks.
+  const wrappers: TestWrapperModel[] = [];
+  if ((component.providerRequirements ?? []).some((p) => p.kind === 'form')) {
+    wrappers.push({ kind: 'form-provider' });
+    imports.push({ from: 'react-hook-form', named: ['FormProvider', 'useForm'] });
+  }
+
   // 2. Scenarios ---------------------------------------------------------------
   const scenarios: TestScenarioModel[] = [];
   addBaselineHeadingScenario(component, scenarios);
@@ -139,13 +167,17 @@ export function planAdvancedScenarios(
       imports,
       setup,
       scenarios,
-      diagnostics: component.diagnostics,
+      diagnostics,
       moduleMocks,
+      wrappers: wrappers.length > 0 ? wrappers : undefined,
     },
-    diagnostics: component.diagnostics,
+    diagnostics,
   };
 }
 
+/** Translations return their keys; `i18n` covers language switchers. */
+export const I18N_DEFAULT =
+  "{ t: (key: string) => key, i18n: { language: 'en', resolvedLanguage: 'en', changeLanguage: vi.fn() } }";
 const MUTATION_DEFAULT =
   '{ mutate: vi.fn(), mutateAsync: vi.fn(), reset: vi.fn(), isPending: false, isError: false, error: null }';
 const QUERY_DEFAULT =
@@ -160,7 +192,7 @@ function buildDefaultHookReturn(binding: HookBindingModel): string {
     case 'query':
       return QUERY_DEFAULT;
     case 'i18n':
-      return '{ t: (key: string) => key }';
+      return I18N_DEFAULT;
     case 'session':
     case 'store': {
       const fields = (binding.destructuredProps ?? []).map((prop) => {

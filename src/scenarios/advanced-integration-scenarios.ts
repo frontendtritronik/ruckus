@@ -15,8 +15,10 @@ import type {
   TestWrapperModel,
   UserActionModel,
 } from '../model/test-model.js';
-import { resolveComponentImportPath } from '../renderer/import-path.js';
-import type { AdvancedScenarioPlanResult } from './advanced-scenarios.js';
+import * as path from 'node:path';
+import type { TestProviderDefinition } from '../config/test-providers.js';
+import { rebaseModuleSpecifier, resolveComponentImportPath } from '../renderer/import-path.js';
+import { I18N_DEFAULT, type AdvancedScenarioPlanResult } from './advanced-scenarios.js';
 import { buildRequiredPropsAndArrangement } from './intermediate-scenarios.js';
 import { buildSubmitActions } from './shared.js';
 
@@ -25,6 +27,8 @@ import { buildSubmitActions } from './shared.js';
  *
  * - Real providers: TanStack QueryClient, router (MemoryRouter or a TanStack test router),
  *   and real Zustand stores (reset to their initial state before each test).
+ * - Providers declared in ruckus.json `testProviders` are mounted from their declared
+ *   setup/wrap/reset, innermost (closest to the component), in declaration order.
  * - The ONLY mocked boundary is the request function each query/mutation calls
  *   (e.g. `loginWithCredentials` in `auth.api.ts`), mocked with `importOriginal` so the
  *   rest of that module stays real.
@@ -113,10 +117,40 @@ export function planAdvancedIntegrationScenarios(
     }
   }
 
+  if (providerReqs.some((p) => p.kind === 'form')) {
+    wrappers.push({ kind: 'form-provider' });
+    imports.push({ from: 'react-hook-form', named: ['FormProvider', 'useForm'] });
+  }
+
+  // Declared providers (ruckus.json testProviders) ------------------------------
+  const declared: TestProviderDefinition[] = [];
+  for (const req of providerReqs) {
+    if (req.kind === 'custom' && req.customProvider && !declared.includes(req.customProvider)) {
+      declared.push(req.customProvider);
+    }
+  }
+  for (const provider of declared) {
+    for (const imp of provider.imports) {
+      imports.push({
+        from: importFromConfig(imp.from, provider.configDir, testFilePath),
+        named: imp.named,
+        defaultImport: imp.default,
+      });
+    }
+    if (provider.wrap || provider.setup.length > 0) {
+      wrappers.push({ kind: 'custom', name: provider.name, setup: provider.setup, wrap: provider.wrap });
+    }
+    for (const statement of provider.reset) setup.push({ statement });
+  }
+
   // 2. Hook dependencies -----------------------------------------------------
   for (const binding of bindings) {
     const integ = binding.integration;
     switch (binding.kind) {
+      case 'custom':
+        // Rendered for real inside its declared provider (see above).
+        break;
+
       case 'router':
         if (binding.hookName === 'useNavigate') {
           skipped.push({
@@ -198,7 +232,7 @@ export function planAdvancedIntegrationScenarios(
               {
                 name: binding.hookName,
                 kind: 'hook',
-                defaultReturnExpression: '{ t: (key: string) => key }',
+                defaultReturnExpression: I18N_DEFAULT,
               },
             ],
           });
@@ -306,6 +340,11 @@ export function planAdvancedIntegrationScenarios(
     },
     diagnostics,
   };
+}
+
+/** Config paths are relative to ruckus.json; packages and tsconfig aliases are kept as written. */
+function importFromConfig(from: string, configDir: string, testFilePath: string): string {
+  return rebaseModuleSpecifier(from, path.join(configDir, 'ruckus.json'), testFilePath);
 }
 
 type ScenarioFactory = (

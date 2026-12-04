@@ -1,4 +1,6 @@
+import * as path from 'node:path';
 import ts from 'typescript';
+import type { TestProviderDefinition } from '../config/test-providers.js';
 import type {
   ComponentModel,
   DependencyModel,
@@ -43,6 +45,25 @@ const STORE_PACKAGES = new Set([
   'mobx-react-lite',
 ]);
 const I18N_PACKAGES = new Set(['react-i18next']);
+const FORM_PACKAGE = 'react-hook-form';
+/** react-hook-form hooks that read the form from <FormProvider> unless given `control`. */
+const FORM_CONTEXT_HOOKS = new Set(['useFormContext', 'useController', 'useWatch', 'useFormState', 'useFieldArray']);
+/**
+ * Packages whose hooks work without any provider above them: they run for real in every
+ * mode and need no ruckus.json declaration. Subpaths are included ("@base-ui/react/use-render").
+ */
+const PROVIDER_FREE_PACKAGES = [
+  '@base-ui/react',
+  '@tanstack/react-table',
+  '@tanstack/react-virtual',
+  'react-dom',
+  'react-day-picker',
+  'sonner',
+  'i18next',
+  'lucide-react',
+];
+const isProviderFreePackage = (source: string): boolean =>
+  PROVIDER_FREE_PACKAGES.some((p) => source === p || source.startsWith(`${p}/`));
 
 const SERVER_STATE_PACKAGE_HOOKS = new Set([
   'useQuery',
@@ -55,19 +76,34 @@ const QUERY_HOOK_PATTERN = /^use[A-Z]\w*(?:Query|InfiniteQuery|SuspenseQuery)$/;
 const MUTATION_HOOK_PATTERN = /^use[A-Z]\w*Mutation$/;
 const STORE_OR_SESSION_HOOK_PATTERN = /^use[A-Z]\w*(?:Store|Session|Auth|Context|Selector|Dispatch)$/;
 
-export function analyzeAdvancedComponent(sourceFile: ts.SourceFile): ComponentModel {
+export interface AdvancedAnalyzerOptions {
+  /** Providers declared in ruckus.json `testProviders`; they take precedence over built-in handling. */
+  testProviders?: TestProviderDefinition[];
+}
+
+export function analyzeAdvancedComponent(
+  sourceFile: ts.SourceFile,
+  options: AdvancedAnalyzerOptions = {}
+): ComponentModel {
   const diagnostics: Diagnostic[] = [];
   const sourcePath = sourceFile.fileName;
   const localTypes = collectLocalTypeShapes(sourceFile);
   const importMap = collectImportMap(sourceFile);
 
-  const imports = analyzeAdvancedImports(sourceFile, importMap);
+  const imports = analyzeAdvancedImports(sourceFile, importMap, options.testProviders ?? []);
   const { dependencies, providers, providerRequirements, hookSourceMap } = imports;
   for (const hook of imports.unclassifiedHooks) {
     diagnostics.push({
       code: 'LOCAL_HOOK_NOT_CLASSIFIED',
       severity: 'warning',
-      message: `Custom hook "${hook}" does not match a supported pattern (TanStack Query hook, Zustand store, Context); it is left unmocked.`,
+      message: `Custom hook "${hook}" does not match a supported pattern (TanStack Query hook, Zustand store, Context); it is left unmocked. If it needs a provider, declare it in ruckus.json "testProviders".`,
+    });
+  }
+  for (const { source, hooks } of imports.unregisteredPackageHooks) {
+    diagnostics.push({
+      code: 'PACKAGE_HOOK_NOT_REGISTERED',
+      severity: 'warning',
+      message: `${hooks.map((h) => `"${h}"`).join(', ')} from "${source}" ${hooks.length > 1 ? 'are' : 'is'} not a known provider hook and ${hooks.length > 1 ? 'run' : 'runs'} unmocked without a provider. If ${hooks.length > 1 ? 'they need' : 'it needs'} one, declare "${source}" in ruckus.json "testProviders".`,
     });
   }
 
@@ -167,18 +203,23 @@ interface HookImportInfo {
   kind: HookBindingKind;
   /** Present for hooks resolved to a project file (relative import or tsconfig alias). */
   moduleAnalysis?: HookModuleAnalysis;
+  /** Present for hooks covered by a ruckus.json testProviders entry. */
+  customProvider?: TestProviderDefinition;
 }
 
 function analyzeAdvancedImports(
   sourceFile: ts.SourceFile,
-  importMap: Map<string, ImportedBinding>
+  importMap: Map<string, ImportedBinding>,
+  testProviders: TestProviderDefinition[]
 ): {
   dependencies: DependencyModel[];
   providers: string[];
   providerRequirements: ProviderRequirementModel[];
   hookSourceMap: Map<string, HookImportInfo>;
   unclassifiedHooks: string[];
+  unregisteredPackageHooks: Array<{ source: string; hooks: string[] }>;
 } {
+  const unregisteredPackageHooks: Array<{ source: string; hooks: string[] }> = [];
   const dependencies: DependencyModel[] = [];
   const providers: string[] = [];
   const providerRequirements: ProviderRequirementModel[] = [];
@@ -225,6 +266,45 @@ function analyzeAdvancedImports(
       continue;
     }
 
+    // Declared providers win over built-in handling: the developer said how to provide them.
+    const customProvider = matchTestProvider(source, sourceFile.fileName, testProviders);
+    if (customProvider) {
+      const covered = specifiers.filter((spec) => {
+        const importedName = importMap.get(spec)?.importedName ?? spec;
+        if (!/^use[A-Z0-9]/.test(importedName)) return false;
+        return !customProvider.hooks || customProvider.hooks.includes(importedName);
+      });
+      dependencies.push({
+        source,
+        specifiers,
+        supportedInBasic: false,
+        local: Boolean(resolveLocalModule(source, sourceFile.fileName)) || undefined,
+      });
+      if (!providers.includes(source)) providers.push(source);
+      providerRequirements.push({
+        kind: 'custom',
+        sourcePackage: source,
+        hooksUsed: covered,
+        customProvider,
+      });
+      for (const hook of covered) hookSourceMap.set(hook, { source, kind: 'custom', customProvider });
+      continue;
+    }
+
+    if (source === FORM_PACKAGE) {
+      // useForm() owns its form; context hooks need a <FormProvider> above the component
+      // unless the component creates the form itself (and passes `control`).
+      const imported = specifiers.map((s) => importMap.get(s)?.importedName ?? s);
+      const contextHooks = imported.filter((h) => FORM_CONTEXT_HOOKS.has(h));
+      const needsProvider =
+        imported.includes('useFormContext') || (contextHooks.length > 0 && !imported.includes('useForm'));
+      if (needsProvider) addProviderReq('form', source, contextHooks);
+      dependencies.push({ source, specifiers, supportedInBasic: false });
+      continue;
+    }
+
+    if (isProviderFreePackage(source)) continue;
+
     if (ROUTER_PACKAGES.has(source)) {
       addPackageHooks(source, specifiers, 'router', () => 'router');
       continue;
@@ -255,7 +335,12 @@ function analyzeAdvancedImports(
     // Project-local imports: relative paths and tsconfig path aliases (e.g. "@/features/...").
     // Custom hooks are followed into their module to learn what they wrap.
     const localFile = resolveLocalModule(source, sourceFile.fileName);
-    if (!localFile) continue;
+    if (!localFile) {
+      // A package this analyzer has no rules for: its hooks may need a provider nobody declared
+      const hooks = specifiers.filter((s) => /^use[A-Z0-9]/.test(importMap.get(s)?.importedName ?? s));
+      if (hooks.length > 0) unregisteredPackageHooks.push({ source, hooks });
+      continue;
+    }
     dependencies.push({ source, specifiers, supportedInBasic: false, local: true });
 
     for (const spec of specifiers) {
@@ -283,7 +368,43 @@ function analyzeAdvancedImports(
     }
   }
 
-  return { dependencies, providers, providerRequirements, hookSourceMap, unclassifiedHooks };
+  return {
+    dependencies,
+    providers,
+    providerRequirements,
+    hookSourceMap,
+    unclassifiedHooks,
+    unregisteredPackageHooks,
+  };
+}
+
+const providerFileCache = new Map<string, string | null>();
+
+/**
+ * An entry covers an import when the specifiers are identical, or when both resolve to the
+ * same project file (the entry's path is relative to its ruckus.json; aliases use the
+ * tsconfig found from there).
+ */
+function matchTestProvider(
+  source: string,
+  componentFile: string,
+  testProviders: TestProviderDefinition[]
+): TestProviderDefinition | undefined {
+  const exact = testProviders.find((p) => p.module === source);
+  if (exact || testProviders.length === 0) return exact;
+
+  const importedFile = resolveLocalModule(source, componentFile);
+  if (!importedFile) return undefined;
+  return testProviders.find((p) => {
+    const key = `${p.configDir}\0${p.module}`;
+    if (!providerFileCache.has(key)) {
+      providerFileCache.set(
+        key,
+        resolveLocalModule(p.module, path.join(p.configDir, 'ruckus.json')) ?? null
+      );
+    }
+    return providerFileCache.get(key) === importedFile;
+  });
 }
 
 /**
@@ -305,6 +426,7 @@ function collectHookBindings(
       const info = hookSourceMap.get(callee);
       if (info) {
         const binding: HookBindingModel = { hookName: callee, source: info.source, kind: info.kind };
+        if (info.customProvider) binding.customProvider = info.customProvider;
 
         if (info.moduleAnalysis) {
           const m = info.moduleAnalysis;

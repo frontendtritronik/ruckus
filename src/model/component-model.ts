@@ -1,4 +1,5 @@
 import type { Diagnostic } from './diagnostic.js';
+import type { TestProviderDefinition } from '../config/test-providers.js';
 
 export type ExportKind = 'named' | 'default';
 export type PropKind = 'primitive' | 'function' | 'object' | 'array' | 'union' | 'unsupported';
@@ -194,12 +195,14 @@ export const MODE_PROFILES: Record<ModeName, ModeProfile> = {
 
 // Add these interfaces alongside the existing ones in src/model/component-model.ts
 
-export type ProviderKind = 'router' | 'query-client' | 'i18n' | 'context' | 'store';
+export type ProviderKind = 'router' | 'query-client' | 'i18n' | 'context' | 'store' | 'form' | 'custom';
 
 export interface ProviderRequirementModel {
   kind: ProviderKind;
   sourcePackage: string;
   hooksUsed: string[];
+  /** kind 'custom': the ruckus.json testProviders entry that covers this import. */
+  customProvider?: TestProviderDefinition;
 }
 
 export type HookBindingKind =
@@ -209,7 +212,8 @@ export type HookBindingKind =
   | 'store'
   | 'session'
   | 'i18n'
-  | 'context';
+  | 'context'
+  | 'custom';
 
 export interface HookBindingModel {
   hookName: string;
@@ -220,6 +224,8 @@ export interface HookBindingModel {
   loadingText?: string; // e.g., "Signing in..."
   errorText?: string; // e.g., "Failed to login. Please check your credentials."
   retryText?: string; // accessible name of a button that calls refetch(), e.g. "Retry"
+  /** kind 'custom': the ruckus.json testProviders entry that covers this hook. */
+  customProvider?: TestProviderDefinition;
   /** Integration-mode analysis: what sits behind this hook and how it can be tested for real. */
   integration?: HookIntegrationModel;
 }

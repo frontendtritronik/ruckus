@@ -88,8 +88,14 @@ export interface MockBehaviorOverride {
 }
 
 export interface TestWrapperModel {
-  kind: 'query-client' | 'memory-router' | 'tanstack-router';
+  kind: 'query-client' | 'memory-router' | 'tanstack-router' | 'form-provider' | 'custom';
   initialEntries?: string[];
+  /** kind 'custom': provider name (for the generated comment). */
+  name?: string;
+  /** kind 'custom': statements run inside renderWithProviders() before rendering. */
+  setup?: string[];
+  /** kind 'custom': JSX with a {children} slot where the component is rendered. */
+  wrap?: string;
 }
 
 export interface SkippedScenarioModel {
