@@ -61,7 +61,48 @@ export const DEFAULT_RULES: Record<string, RuleSeverity> = {
     'constant-enum-upper-snake-case': 'warning',
 };
 
-export const IGNORE_DIRS = ['node_modules', '.git', 'dist', 'build', '.next', 'coverage'];
+const SEVERITIES: readonly RuleSeverity[] = ['error', 'warning', 'off'];
+
+export interface ResolvedRules {
+    /** Effective rules: DEFAULT_RULES overridden by valid entries from ruckus.json */
+    rules: Record<string, RuleSeverity>;
+    /** True when ruckus.json has no usable 'rules' block, so every rule is a default */
+    usingDefaults: boolean;
+    /** Rule names whose severity came from ruckus.json */
+    configured: Set<string>;
+    /** Rule names in ruckus.json that no check knows about (likely typos) */
+    unknown: string[];
+    /** Entries in ruckus.json whose severity is not 'error' | 'warning' | 'off' (ignored) */
+    invalid: { rule: string; value: unknown }[];
+}
+
+// Single place that merges ruckus.json 'rules' over the defaults, shared by 'check convention' and 'config'
+export function resolveRules(configRules: unknown): ResolvedRules {
+    const rules: Record<string, RuleSeverity> = { ...DEFAULT_RULES };
+    const configured = new Set<string>();
+    const unknown: string[] = [];
+    const invalid: { rule: string; value: unknown }[] = [];
+
+    const hasBlock = !!configRules && typeof configRules === 'object' && !Array.isArray(configRules);
+    if (hasBlock) {
+        for (const [rule, value] of Object.entries(configRules as Record<string, unknown>)) {
+            if (!(rule in DEFAULT_RULES)) {
+                unknown.push(rule);
+                continue;
+            }
+            if (typeof value === 'string' && (SEVERITIES as readonly string[]).includes(value)) {
+                rules[rule] = value as RuleSeverity;
+                configured.add(rule);
+            } else {
+                invalid.push({ rule, value });
+            }
+        }
+    }
+
+    return { rules, usingDefaults: configured.size === 0, configured, unknown, invalid };
+}
+
+export const IGNORE_DIRS =['node_modules', '.git', 'dist', 'build', '.next', 'coverage'];
 
 // --- Casing Utilities ---
 const CASE_VALIDATORS: Record<CaseType, (str: string) => boolean> = {

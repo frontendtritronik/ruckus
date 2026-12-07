@@ -16,6 +16,8 @@ export interface RuckusConfig {
     renovateProvider?: string;
     renovateRepoUrl?: string;
     renovate?: RenovateSettings;
+    /** Raw 'rules' block for 'ruckus check convention'; resolve it with resolveRules() */
+    rules?: Record<string, unknown>;
 }
 
 const defaultConfig: RuckusConfig = {
@@ -79,6 +81,14 @@ export function loadConfig(): RuckusConfig {
                     validatedConfig.renovate = { autoPr: r.autoPr, autoMerge: r.autoMerge, cron: r.cron };
                 } else {
                     logger.warning("Invalid 'renovate' block in ruckus.json. Expected { autoPr: boolean, autoMerge: boolean, cron: string }. Run 'ruckus renovate init' to regenerate it.");
+                }
+            }
+            if ('rules' in userConfig) {
+                const r = userConfig.rules;
+                if (r && typeof r === 'object' && !Array.isArray(r)) {
+                    validatedConfig.rules = r;
+                } else {
+                    logger.warning("Invalid 'rules' block in ruckus.json. Expected an object of rule names to 'error' | 'warning' | 'off'. Using default rules.");
                 }
             }
         }

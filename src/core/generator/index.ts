@@ -59,7 +59,8 @@ export function generateFeatureStructure(
                 if (includeTests) {
                     const rootFolder = displayPath.split('/')[0] || '';
                     if (testableFolders.includes(rootFolder)) {
-                        const extension = itemName.endsWith('.tsx') ? '.test.tsx' : '.test.ts';
+                        // '.spec' matches the files written by 'ruckus create-test' (see writer/output-path.ts)
+                        const extension = itemName.endsWith('.tsx') ? '.spec.tsx' : '.spec.ts';
                         const baseName = itemName.substring(0, itemName.lastIndexOf('.'));
                         const testFileName = `${baseName}${extension}`;
                         const absoluteTestFilePath = path.join(currentPath, testFileName);
