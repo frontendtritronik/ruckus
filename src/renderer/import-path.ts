@@ -17,3 +17,23 @@ export function resolveComponentImportPath(testFilePath: string, componentFilePa
 
   return rel;
 }
+
+/**
+ * Re-expresses a module specifier written in `fromFile` so it resolves the same module
+ * from `testFilePath`. Only relative specifiers change; package names and tsconfig aliases
+ * (`@/api`) resolve identically from anywhere in the project. Extensions are kept as written.
+ */
+export function rebaseModuleSpecifier(
+  specifier: string,
+  fromFile: string,
+  testFilePath: string
+): string {
+  if (!specifier.startsWith('./') && !specifier.startsWith('../') && specifier !== '.' && specifier !== '..') {
+    return specifier;
+  }
+  const target = path.resolve(path.dirname(path.resolve(fromFile)), specifier);
+  let rel = path.relative(path.dirname(path.resolve(testFilePath)), target).split(path.sep).join('/');
+  if (rel === '') rel = '.';
+  if (!rel.startsWith('.')) rel = `./${rel}`;
+  return rel;
+}

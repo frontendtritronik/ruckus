@@ -1,32 +1,38 @@
-import * as ts from 'typescript';
+import * as path from 'node:path';
+import ts from 'typescript';
+import type { TestProviderDefinition } from '../config/test-providers.js';
 import type {
-  AsyncFlowModel,
   ComponentModel,
-  ConditionModel,
   DependencyModel,
-  ElementModel,
-  ExportKind,
   HookBindingKind,
   HookBindingModel,
-  InteractionModel,
-  ListRenderModel,
-  PropKind,
-  PropModel,
-  PropShapeField,
   ProviderKind,
   ProviderRequirementModel,
-  StateModel,
 } from '../model/component-model.js';
 import type { Diagnostic } from '../model/diagnostic.js';
+import { runtimeSpecifiers, type ComponentFunction } from './core/ast-utils.js';
+import { locateExportedComponent } from './core/component-locator.js';
+import { collectLocalTypeShapes, extractShapedProps } from './core/props.js';
+import { analyzeJsxTree, analyzeStateAndAsync } from './core/rich-analysis.js';
+import {
+  analyzeHookModule,
+  collectImportMap,
+  findRequestFunctionNames,
+  resolveRequestFunctions,
+  type HookModuleAnalysis,
+  type ImportedBinding,
+} from './hook-module-analyzer.js';
+import { resolveLocalModule } from './module-resolver.js';
 
-const ROUTER_PACKAGES = new Set([
-  'react-router',
-  'react-router-dom',
-  '@tanstack/react-router',
-]);
+/**
+ * Advanced policy: everything Intermediate analyzes (same shared core, nothing rejected
+ * for being stateful or connected) plus classification of application dependencies —
+ * router, TanStack Query, stores, i18n, Context and custom hooks followed into their
+ * modules — into hook bindings with integration-test information.
+ */
 
+const ROUTER_PACKAGES = new Set(['react-router', 'react-router-dom', '@tanstack/react-router']);
 const QUERY_PACKAGES = new Set(['@tanstack/react-query', 'react-query', 'swr']);
-
 const STORE_PACKAGES = new Set([
   'zustand',
   'redux',
@@ -38,44 +44,71 @@ const STORE_PACKAGES = new Set([
   'mobx-react',
   'mobx-react-lite',
 ]);
-
 const I18N_PACKAGES = new Set(['react-i18next']);
+const FORM_PACKAGE = 'react-hook-form';
+/** react-hook-form hooks that read the form from <FormProvider> unless given `control`. */
+const FORM_CONTEXT_HOOKS = new Set(['useFormContext', 'useController', 'useWatch', 'useFormState', 'useFieldArray']);
+/**
+ * Packages whose hooks work without any provider above them: they run for real in every
+ * mode and need no ruckus.json declaration. Subpaths are included ("@base-ui/react/use-render").
+ */
+const PROVIDER_FREE_PACKAGES = [
+  '@base-ui/react',
+  '@tanstack/react-table',
+  '@tanstack/react-virtual',
+  'react-dom',
+  'react-day-picker',
+  'sonner',
+  'i18next',
+  'lucide-react',
+];
+const isProviderFreePackage = (source: string): boolean =>
+  PROVIDER_FREE_PACKAGES.some((p) => source === p || source.startsWith(`${p}/`));
 
+const SERVER_STATE_PACKAGE_HOOKS = new Set([
+  'useQuery',
+  'useSuspenseQuery',
+  'useInfiniteQuery',
+  'useSuspenseInfiniteQuery',
+  'useMutation',
+]);
 const QUERY_HOOK_PATTERN = /^use[A-Z]\w*(?:Query|InfiniteQuery|SuspenseQuery)$/;
 const MUTATION_HOOK_PATTERN = /^use[A-Z]\w*Mutation$/;
-const STORE_OR_SESSION_HOOK_PATTERN =
-  /^use[A-Z]\w*(?:Store|Session|Auth|Context|Selector|Dispatch)$/;
+const STORE_OR_SESSION_HOOK_PATTERN = /^use[A-Z]\w*(?:Store|Session|Auth|Context|Selector|Dispatch)$/;
 
-const LAYOUT_TAGS = new Set([
-  'div',
-  'span',
-  'section',
-  'main',
-  'header',
-  'footer',
-  'article',
-  'aside',
-  'nav',
-  'ul',
-  'ol',
-  'li',
-  'label',
-  'form',
-  'fieldset',
-  'legend',
-]);
+export interface AdvancedAnalyzerOptions {
+  /** Providers declared in ruckus.json `testProviders`; they take precedence over built-in handling. */
+  testProviders?: TestProviderDefinition[];
+}
 
-export function analyzeAdvancedComponent(sourceFile: ts.SourceFile): ComponentModel {
+export function analyzeAdvancedComponent(
+  sourceFile: ts.SourceFile,
+  options: AdvancedAnalyzerOptions = {}
+): ComponentModel {
   const diagnostics: Diagnostic[] = [];
   const sourcePath = sourceFile.fileName;
-
   const localTypes = collectLocalTypeShapes(sourceFile);
-  const { dependencies, providers, providerRequirements, hookSourceMap } =
-    analyzeAdvancedImports(sourceFile);
+  const importMap = collectImportMap(sourceFile);
 
-  const componentInfo = findExportedComponent(sourceFile);
+  const imports = analyzeAdvancedImports(sourceFile, importMap, options.testProviders ?? []);
+  const { dependencies, providers, providerRequirements, hookSourceMap } = imports;
+  for (const hook of imports.unclassifiedHooks) {
+    diagnostics.push({
+      code: 'LOCAL_HOOK_NOT_CLASSIFIED',
+      severity: 'warning',
+      message: `Custom hook "${hook}" does not match a supported pattern (TanStack Query hook, Zustand store, Context); it is left unmocked. If it needs a provider, declare it in ruckus.json "testProviders".`,
+    });
+  }
+  for (const { source, hooks } of imports.unregisteredPackageHooks) {
+    diagnostics.push({
+      code: 'PACKAGE_HOOK_NOT_REGISTERED',
+      severity: 'warning',
+      message: `${hooks.map((h) => `"${h}"`).join(', ')} from "${source}" ${hooks.length > 1 ? 'are' : 'is'} not a known provider hook and ${hooks.length > 1 ? 'run' : 'runs'} unmocked without a provider. If ${hooks.length > 1 ? 'they need' : 'it needs'} one, declare "${source}" in ruckus.json "testProviders".`,
+    });
+  }
 
-  if (!componentInfo) {
+  const component = locateExportedComponent(sourceFile, { requirePascalCase: false, includeDeferredExports: true });
+  if (!component) {
     diagnostics.push({
       code: 'NO_EXPORTED_COMPONENT',
       severity: 'error',
@@ -101,27 +134,54 @@ export function analyzeAdvancedComponent(sourceFile: ts.SourceFile): ComponentMo
     };
   }
 
-  const props = extractProps(componentInfo.node, localTypes, diagnostics);
-  const { state, effects, asyncFlows, hookBindings } = analyzeAdvancedHooks(
-    componentInfo.node,
-    dependencies,
-    hookSourceMap,
-    providerRequirements,
-    providers
+  const props = extractShapedProps(component.node, localTypes, (name, typeText) =>
+    diagnostics.push({
+      code: 'UNSUPPORTED_PROP_ADVANCED',
+      severity: 'warning',
+      message: `Prop "${name}" uses a complex type (${typeText}); falling back to default placeholder.`,
+    })
   );
 
+  const hookBindings = collectHookBindings(component.node, hookSourceMap, importMap, sourcePath);
+
+  const importedSpecifiers = new Set(dependencies.flatMap((d) => d.specifiers));
+  const { state, effects, asyncFlows, contextCalls } = analyzeStateAndAsync(
+    component.node,
+    importedSpecifiers
+  );
+  if (
+    contextCalls.some((c) => c === 'useContext' || c === 'React.useContext') &&
+    !providers.includes('react')
+  ) {
+    providers.push('react');
+    providerRequirements.push({ kind: 'context', sourcePackage: 'react', hooksUsed: ['useContext'] });
+  }
+  // Server-state hooks are async flows too (planners handle them through their bindings)
+  for (const binding of hookBindings) {
+    if (binding.kind === 'mutation') asyncFlows.push({ trigger: 'submit', sourceDependency: binding.hookName });
+    if (binding.kind === 'query') asyncFlows.push({ trigger: 'mount', sourceDependency: binding.hookName });
+  }
+
   const { elements, interactions, conditions, lists } = analyzeJsxTree(
-    componentInfo.node,
+    component.node,
     props,
     state,
-    hookBindings,
-    diagnostics
+    diagnostics,
+    {
+      ternaryFallbackText: true,
+      hookBindings,
+      unsupportedElement: (tag) => ({
+        code: 'UNSUPPORTED_ELEMENT_ADVANCED',
+        severity: 'warning',
+        message: `HTML element <${tag}> is outside standard element assertions.`,
+      }),
+    }
   );
 
   return {
-    name: componentInfo.name,
+    name: component.name,
     sourcePath,
-    exportKind: componentInfo.exportKind,
+    exportKind: component.exportKind,
     props,
     elements,
     interactions,
@@ -141,33 +201,53 @@ export function analyzeAdvancedComponent(sourceFile: ts.SourceFile): ComponentMo
 interface HookImportInfo {
   source: string;
   kind: HookBindingKind;
+  /** Present for hooks resolved to a project file (relative import or tsconfig alias). */
+  moduleAnalysis?: HookModuleAnalysis;
+  /** Present for hooks covered by a ruckus.json testProviders entry. */
+  customProvider?: TestProviderDefinition;
 }
 
-function analyzeAdvancedImports(sourceFile: ts.SourceFile): {
+function analyzeAdvancedImports(
+  sourceFile: ts.SourceFile,
+  importMap: Map<string, ImportedBinding>,
+  testProviders: TestProviderDefinition[]
+): {
   dependencies: DependencyModel[];
   providers: string[];
   providerRequirements: ProviderRequirementModel[];
   hookSourceMap: Map<string, HookImportInfo>;
+  unclassifiedHooks: string[];
+  unregisteredPackageHooks: Array<{ source: string; hooks: string[] }>;
 } {
+  const unregisteredPackageHooks: Array<{ source: string; hooks: string[] }> = [];
   const dependencies: DependencyModel[] = [];
   const providers: string[] = [];
   const providerRequirements: ProviderRequirementModel[] = [];
   const hookSourceMap = new Map<string, HookImportInfo>();
+  const unclassifiedHooks: string[] = [];
 
   const addProviderReq = (kind: ProviderKind, sourcePackage: string, hooksUsed: string[]) => {
-    if (!providers.includes(sourcePackage)) {
-      providers.push(sourcePackage);
-    }
+    if (!providers.includes(sourcePackage)) providers.push(sourcePackage);
     const existing = providerRequirements.find(
       (p) => p.kind === kind && p.sourcePackage === sourcePackage
     );
     if (existing) {
-      for (const h of hooksUsed) {
-        if (!existing.hooksUsed.includes(h)) existing.hooksUsed.push(h);
-      }
+      for (const h of hooksUsed) if (!existing.hooksUsed.includes(h)) existing.hooksUsed.push(h);
     } else {
       providerRequirements.push({ kind, sourcePackage, hooksUsed: [...hooksUsed] });
     }
+  };
+
+  const addPackageHooks = (
+    source: string,
+    specifiers: string[],
+    providerKind: ProviderKind,
+    kindOf: (hook: string) => HookBindingKind
+  ) => {
+    const hooks = specifiers.filter((s) => s.startsWith('use'));
+    addProviderReq(providerKind, source, hooks);
+    for (const h of hooks) hookSourceMap.set(h, { source, kind: kindOf(h) });
+    dependencies.push({ source, specifiers, supportedInBasic: false });
   };
 
   for (const stmt of sourceFile.statements) {
@@ -175,22 +255,7 @@ function analyzeAdvancedImports(sourceFile: ts.SourceFile): {
     if (stmt.importClause?.isTypeOnly) continue;
 
     const source = stmt.moduleSpecifier.text;
-    const specifiers: string[] = [];
-
-    if (stmt.importClause?.name) {
-      specifiers.push(stmt.importClause.name.text);
-    }
-    if (stmt.importClause?.namedBindings) {
-      if (ts.isNamedImports(stmt.importClause.namedBindings)) {
-        for (const el of stmt.importClause.namedBindings.elements) {
-          if (el.isTypeOnly) continue;
-          specifiers.push(el.name.text);
-        }
-      } else if (ts.isNamespaceImport(stmt.importClause.namedBindings)) {
-        specifiers.push(stmt.importClause.namedBindings.name.text);
-      }
-    }
-
+    const specifiers = runtimeSpecifiers(stmt);
     if (stmt.importClause && specifiers.length === 0) continue;
 
     if (source === 'react') {
@@ -201,124 +266,197 @@ function analyzeAdvancedImports(sourceFile: ts.SourceFile): {
       continue;
     }
 
-    if (ROUTER_PACKAGES.has(source)) {
-      const hooks = specifiers.filter((s) => s.startsWith('use'));
-      addProviderReq('router', source, hooks);
-      for (const h of hooks) {
-        hookSourceMap.set(h, { source, kind: 'router' });
-      }
+    // Declared providers win over built-in handling: the developer said how to provide them.
+    const customProvider = matchTestProvider(source, sourceFile.fileName, testProviders);
+    if (customProvider) {
+      const covered = specifiers.filter((spec) => {
+        const importedName = importMap.get(spec)?.importedName ?? spec;
+        if (!/^use[A-Z0-9]/.test(importedName)) return false;
+        return !customProvider.hooks || customProvider.hooks.includes(importedName);
+      });
+      dependencies.push({
+        source,
+        specifiers,
+        supportedInBasic: false,
+        local: Boolean(resolveLocalModule(source, sourceFile.fileName)) || undefined,
+      });
+      if (!providers.includes(source)) providers.push(source);
+      providerRequirements.push({
+        kind: 'custom',
+        sourcePackage: source,
+        hooksUsed: covered,
+        customProvider,
+      });
+      for (const hook of covered) hookSourceMap.set(hook, { source, kind: 'custom', customProvider });
+      continue;
+    }
+
+    if (source === FORM_PACKAGE) {
+      // useForm() owns its form; context hooks need a <FormProvider> above the component
+      // unless the component creates the form itself (and passes `control`).
+      const imported = specifiers.map((s) => importMap.get(s)?.importedName ?? s);
+      const contextHooks = imported.filter((h) => FORM_CONTEXT_HOOKS.has(h));
+      const needsProvider =
+        imported.includes('useFormContext') || (contextHooks.length > 0 && !imported.includes('useForm'));
+      if (needsProvider) addProviderReq('form', source, contextHooks);
       dependencies.push({ source, specifiers, supportedInBasic: false });
+      continue;
+    }
+
+    if (isProviderFreePackage(source)) continue;
+
+    if (ROUTER_PACKAGES.has(source)) {
+      addPackageHooks(source, specifiers, 'router', () => 'router');
       continue;
     }
 
     if (QUERY_PACKAGES.has(source)) {
-      const hooks = specifiers.filter((s) => s.startsWith('use'));
-      addProviderReq('query-client', source, hooks);
-      for (const h of hooks) {
-        const kind: HookBindingKind = MUTATION_HOOK_PATTERN.test(h) ? 'mutation' : 'query';
-        hookSourceMap.set(h, { source, kind });
-      }
-      dependencies.push({ source, specifiers, supportedInBasic: false });
+      addPackageHooks(source, specifiers, 'query-client', (h) => {
+        if (h === 'useMutation' || MUTATION_HOOK_PATTERN.test(h)) return 'mutation';
+        if (source === 'swr' || SERVER_STATE_PACKAGE_HOOKS.has(h) || QUERY_HOOK_PATTERN.test(h)) {
+          return 'query';
+        }
+        // useQueryClient, useIsFetching, ...: only need the QueryClientProvider
+        return 'context';
+      });
       continue;
     }
 
     if (I18N_PACKAGES.has(source)) {
-      const hooks = specifiers.filter((s) => s.startsWith('use'));
-      addProviderReq('i18n', source, hooks);
-      for (const h of hooks) {
-        hookSourceMap.set(h, { source, kind: 'i18n' });
-      }
-      dependencies.push({ source, specifiers, supportedInBasic: false });
+      addPackageHooks(source, specifiers, 'i18n', () => 'i18n');
       continue;
     }
 
     if (STORE_PACKAGES.has(source)) {
-      const hooks = specifiers.filter((s) => s.startsWith('use'));
-      addProviderReq('store', source, hooks);
-      for (const h of hooks) {
-        hookSourceMap.set(h, { source, kind: 'store' });
-      }
-      dependencies.push({ source, specifiers, supportedInBasic: false });
+      addPackageHooks(source, specifiers, 'store', () => 'store');
       continue;
     }
 
-    // Local relative imports (custom queries, mutations, session hooks, child components, helpers)
-    if (source.startsWith('.')) {
-      dependencies.push({ source, specifiers, supportedInBasic: false });
+    // Project-local imports: relative paths and tsconfig path aliases (e.g. "@/features/...").
+    // Custom hooks are followed into their module to learn what they wrap.
+    const localFile = resolveLocalModule(source, sourceFile.fileName);
+    if (!localFile) {
+      // A package this analyzer has no rules for: its hooks may need a provider nobody declared
+      const hooks = specifiers.filter((s) => /^use[A-Z0-9]/.test(importMap.get(s)?.importedName ?? s));
+      if (hooks.length > 0) unregisteredPackageHooks.push({ source, hooks });
+      continue;
+    }
+    dependencies.push({ source, specifiers, supportedInBasic: false, local: true });
 
-      for (const spec of specifiers) {
-        if (MUTATION_HOOK_PATTERN.test(spec)) {
-          addProviderReq('query-client', source, [spec]);
-          hookSourceMap.set(spec, { source, kind: 'mutation' });
-        } else if (QUERY_HOOK_PATTERN.test(spec)) {
-          addProviderReq('query-client', source, [spec]);
-          hookSourceMap.set(spec, { source, kind: 'query' });
-        } else if (STORE_OR_SESSION_HOOK_PATTERN.test(spec)) {
-          addProviderReq('store', source, [spec]);
-          hookSourceMap.set(spec, { source, kind: 'session' });
-        }
+    for (const spec of specifiers) {
+      if (!/^use[A-Z]/.test(spec)) continue;
+      const importedName = importMap.get(spec)?.importedName ?? spec;
+      const moduleAnalysis = analyzeHookModule(importedName, localFile);
+
+      let kind: HookBindingKind | undefined;
+      if (MUTATION_HOOK_PATTERN.test(spec)) kind = 'mutation';
+      else if (QUERY_HOOK_PATTERN.test(spec)) kind = 'query';
+      else if (moduleAnalysis.kind === 'server-state') kind = moduleAnalysis.serverStateKind ?? 'query';
+      else if (moduleAnalysis.kind === 'zustand-store') kind = 'store';
+      else if (STORE_OR_SESSION_HOOK_PATTERN.test(spec)) kind = 'session';
+      else if (moduleAnalysis.kind === 'context') kind = 'context';
+
+      if (!kind) {
+        unclassifiedHooks.push(spec);
+        continue;
       }
+
+      const providerKind: ProviderKind =
+        kind === 'mutation' || kind === 'query' ? 'query-client' : kind === 'context' ? 'context' : 'store';
+      addProviderReq(providerKind, source, [spec]);
+      hookSourceMap.set(spec, { source, kind, moduleAnalysis });
     }
   }
 
-  return { dependencies, providers, providerRequirements, hookSourceMap };
+  return {
+    dependencies,
+    providers,
+    providerRequirements,
+    hookSourceMap,
+    unclassifiedHooks,
+    unregisteredPackageHooks,
+  };
 }
 
-function analyzeAdvancedHooks(
-  fnNode: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression,
-  dependencies: DependencyModel[],
+const providerFileCache = new Map<string, string | null>();
+
+/**
+ * An entry covers an import when the specifiers are identical, or when both resolve to the
+ * same project file (the entry's path is relative to its ruckus.json; aliases use the
+ * tsconfig found from there).
+ */
+function matchTestProvider(
+  source: string,
+  componentFile: string,
+  testProviders: TestProviderDefinition[]
+): TestProviderDefinition | undefined {
+  const exact = testProviders.find((p) => p.module === source);
+  if (exact || testProviders.length === 0) return exact;
+
+  const importedFile = resolveLocalModule(source, componentFile);
+  if (!importedFile) return undefined;
+  return testProviders.find((p) => {
+    const key = `${p.configDir}\0${p.module}`;
+    if (!providerFileCache.has(key)) {
+      providerFileCache.set(
+        key,
+        resolveLocalModule(p.module, path.join(p.configDir, 'ruckus.json')) ?? null
+      );
+    }
+    return providerFileCache.get(key) === importedFile;
+  });
+}
+
+/**
+ * `const loginMutation = useLoginMutation()` / `const { login, status } = useAuthSession()`
+ * for every classified hook, with integration information attached.
+ */
+function collectHookBindings(
+  fnNode: ComponentFunction,
   hookSourceMap: Map<string, HookImportInfo>,
-  providerRequirements: ProviderRequirementModel[],
-  providers: string[]
-): {
-  state: StateModel[];
-  effects: string[];
-  asyncFlows: AsyncFlowModel[];
-  hookBindings: HookBindingModel[];
-} {
-  const state: StateModel[] = [];
-  const effects: string[] = [];
-  const asyncFlows: AsyncFlowModel[] = [];
+  componentImportMap: Map<string, ImportedBinding>,
+  componentFile: string
+): HookBindingModel[] {
   const hookBindings: HookBindingModel[] = [];
-  const importedSpecifiers = new Set(dependencies.flatMap((d) => d.specifiers));
 
-  function visit(node: ts.Node): void {
-    // Track hook assignments: const loginMutation = useLoginMutation()
-    // or const { login, status } = useAuthSession()
-    if (
-      ts.isVariableDeclaration(node) &&
-      node.initializer &&
-      ts.isCallExpression(node.initializer)
-    ) {
-      const callee = node.initializer.expression.getText();
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
+      const call = node.initializer;
+      const callee = call.expression.getText();
+      const info = hookSourceMap.get(callee);
+      if (info) {
+        const binding: HookBindingModel = { hookName: callee, source: info.source, kind: info.kind };
+        if (info.customProvider) binding.customProvider = info.customProvider;
 
-      if (callee === 'useState' || callee === 'React.useState') {
-        if (ts.isArrayBindingPattern(node.name)) {
-          const [firstEl, secondEl] = node.name.elements;
-          if (
-            firstEl &&
-            ts.isBindingElement(firstEl) &&
-            ts.isIdentifier(firstEl.name) &&
-            secondEl &&
-            ts.isBindingElement(secondEl) &&
-            ts.isIdentifier(secondEl.name)
-          ) {
-            const initArg = node.initializer.arguments[0];
-            state.push({
-              name: firstEl.name.text,
-              setterName: secondEl.name.text,
-              initialValueExpression: initArg ? initArg.getText() : 'undefined',
-              inferredType: inferStateType(initArg),
-            });
+        if (info.moduleAnalysis) {
+          const m = info.moduleAnalysis;
+          binding.integration = {
+            moduleFile: m.moduleFile,
+            moduleKind: m.kind,
+            networkBoundaries: m.networkBoundaries,
+            storeResetExport: m.storeResetExport,
+            unresolvedReason: m.unresolvedReason,
+          };
+        } else {
+          binding.integration = { moduleKind: 'package', networkBoundaries: [] };
+          // Direct useQuery({ queryFn }) / useMutation({ mutationFn }) in the component
+          if (SERVER_STATE_PACKAGE_HOOKS.has(callee)) {
+            const names = findRequestFunctionNames(call);
+            const { boundaries, unresolved } = resolveRequestFunctions(
+              names,
+              componentImportMap,
+              componentFile,
+              callee
+            );
+            binding.integration.networkBoundaries = boundaries;
+            if (boundaries.length === 0) {
+              binding.integration.unresolvedReason =
+                unresolved.length > 0
+                  ? `request function(s) ${unresolved.join(', ')} passed to ${callee} are not imported from a mockable project module.`
+                  : `no queryFn/mutationFn request call could be identified in ${callee}(...).`;
+            }
           }
         }
-      } else if (hookSourceMap.has(callee)) {
-        const info = hookSourceMap.get(callee)!;
-        const binding: HookBindingModel = {
-          hookName: callee,
-          source: info.source,
-          kind: info.kind,
-        };
 
         if (ts.isIdentifier(node.name)) {
           binding.assignedVar = node.name.text;
@@ -329,547 +467,11 @@ function analyzeAdvancedHooks(
         }
 
         hookBindings.push(binding);
-
-        if (info.kind === 'mutation') {
-          asyncFlows.push({
-            trigger: 'submit',
-            sourceDependency: callee,
-          });
-        } else if (info.kind === 'query') {
-          asyncFlows.push({
-            trigger: 'mount',
-            sourceDependency: callee,
-          });
-        }
       }
     }
-
-    if (ts.isCallExpression(node)) {
-      const calleeText = node.expression.getText();
-      if (calleeText === 'useEffect' || calleeText === 'React.useEffect') {
-        effects.push('useEffect');
-        const effectText = node.getText();
-        const calledDep = Array.from(importedSpecifiers).find((spec) =>
-          new RegExp(`\\b${spec}\\b`).test(effectText)
-        );
-        if (calledDep) {
-          asyncFlows.push({ trigger: 'mount', sourceDependency: calledDep });
-        }
-      }
-
-      if (calleeText === 'useContext' || calleeText === 'React.useContext') {
-        if (!providers.includes('react')) {
-          providers.push('react');
-          providerRequirements.push({
-            kind: 'context',
-            sourcePackage: 'react',
-            hooksUsed: ['useContext'],
-          });
-        }
-      }
-    }
-
     ts.forEachChild(node, visit);
-  }
-
-  if (fnNode.body) {
-    visit(fnNode.body);
-  }
-
-  return { state, effects, asyncFlows, hookBindings };
-}
-
-function collectLocalTypeShapes(sourceFile: ts.SourceFile): Map<string, PropShapeField[]> {
-  const shapes = new Map<string, PropShapeField[]>();
-  for (const stmt of sourceFile.statements) {
-    if (ts.isInterfaceDeclaration(stmt)) {
-      shapes.set(stmt.name.text, extractMembersToFields(stmt.members));
-    } else if (ts.isTypeAliasDeclaration(stmt) && ts.isTypeLiteralNode(stmt.type)) {
-      shapes.set(stmt.name.text, extractMembersToFields(stmt.type.members));
-    }
-  }
-  return shapes;
-}
-
-function extractMembersToFields(members: ts.NodeArray<ts.TypeElement>): PropShapeField[] {
-  const fields: PropShapeField[] = [];
-  for (const member of members) {
-    if (ts.isPropertySignature(member) && ts.isIdentifier(member.name)) {
-      fields.push({
-        name: member.name.text,
-        type: member.type ? member.type.getText() : 'string',
-        required: !member.questionToken,
-      });
-    }
-  }
-  return fields;
-}
-
-interface ComponentMatch {
-  name: string;
-  exportKind: ExportKind;
-  node: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression;
-}
-
-function findExportedComponent(sourceFile: ts.SourceFile): ComponentMatch | null {
-  let defaultExportName: string | null = null;
-  const deferredNamedExports: string[] = [];
-  const localFunctions = new Map<
-    string,
-    ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression
-  >();
-
-  for (const stmt of sourceFile.statements) {
-    if (ts.isExportAssignment(stmt) && ts.isIdentifier(stmt.expression)) {
-      defaultExportName = stmt.expression.text;
-    }
-
-    if (
-      ts.isExportDeclaration(stmt) &&
-      stmt.exportClause &&
-      ts.isNamedExports(stmt.exportClause)
-    ) {
-      for (const el of stmt.exportClause.elements) {
-        deferredNamedExports.push(el.propertyName?.text ?? el.name.text);
-      }
-    }
-
-    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-      const hasExport = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-      const hasDefault = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
-      if (hasExport) {
-        return {
-          name: stmt.name.text,
-          exportKind: hasDefault ? 'default' : 'named',
-          node: stmt,
-        };
-      }
-      localFunctions.set(stmt.name.text, stmt);
-    }
-
-    if (ts.isVariableStatement(stmt)) {
-      const hasExport = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-      for (const decl of stmt.declarationList.declarations) {
-        if (
-          ts.isIdentifier(decl.name) &&
-          decl.initializer &&
-          (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
-        ) {
-          if (hasExport) {
-            return {
-              name: decl.name.text,
-              exportKind: 'named',
-              node: decl.initializer,
-            };
-          }
-          localFunctions.set(decl.name.text, decl.initializer);
-        }
-      }
-    }
-  }
-
-  if (defaultExportName && localFunctions.has(defaultExportName)) {
-    return {
-      name: defaultExportName,
-      exportKind: 'default',
-      node: localFunctions.get(defaultExportName)!,
-    };
-  }
-
-  for (const name of deferredNamedExports) {
-    if (localFunctions.has(name)) {
-      return {
-        name,
-        exportKind: 'named',
-        node: localFunctions.get(name)!,
-      };
-    }
-  }
-
-  return null;
-}
-
-function extractProps(
-  fnNode: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression,
-  localTypes: Map<string, PropShapeField[]>,
-  diagnostics: Diagnostic[]
-): PropModel[] {
-  const firstParam = fnNode.parameters[0];
-  if (!firstParam || !firstParam.type) return [];
-
-  const members = resolveTypeMembers(firstParam.type, fnNode.getSourceFile());
-  const props: PropModel[] = [];
-
-  for (const member of members) {
-    if (!ts.isPropertySignature(member) || !ts.isIdentifier(member.name)) continue;
-    const name = member.name.text;
-    const required = !member.questionToken;
-    const typeNode = member.type;
-    const typeText = typeNode ? typeNode.getText() : 'unknown';
-
-    const classified = classifyPropType(name, typeNode, localTypes, diagnostics);
-    props.push({
-      name,
-      type: typeText,
-      required,
-      kind: classified.kind,
-      fields: classified.fields,
-      unionLiterals: classified.unionLiterals,
-    });
-  }
-
-  return props;
-}
-
-function resolveTypeMembers(
-  typeNode: ts.TypeNode,
-  sourceFile: ts.SourceFile
-): ts.NodeArray<ts.TypeElement> | readonly ts.TypeElement[] {
-  if (ts.isTypeLiteralNode(typeNode)) return typeNode.members;
-  if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
-    const targetName = typeNode.typeName.text;
-    for (const stmt of sourceFile.statements) {
-      if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === targetName) {
-        return stmt.members;
-      }
-      if (
-        ts.isTypeAliasDeclaration(stmt) &&
-        stmt.name.text === targetName &&
-        ts.isTypeLiteralNode(stmt.type)
-      ) {
-        return stmt.type.members;
-      }
-    }
-  }
-  return [];
-}
-
-function classifyPropType(
-  propName: string,
-  typeNode: ts.TypeNode | undefined,
-  localTypes: Map<string, PropShapeField[]>,
-  diagnostics: Diagnostic[]
-): { kind: PropKind; fields?: PropShapeField[]; unionLiterals?: string[] } {
-  if (!typeNode) return { kind: 'primitive' };
-
-  if (
-    typeNode.kind === ts.SyntaxKind.StringKeyword ||
-    typeNode.kind === ts.SyntaxKind.NumberKeyword ||
-    typeNode.kind === ts.SyntaxKind.BooleanKeyword
-  ) {
-    return { kind: 'primitive' };
-  }
-
-  if (ts.isFunctionTypeNode(typeNode)) return { kind: 'function' };
-
-  if (ts.isUnionTypeNode(typeNode)) {
-    const literals: string[] = [];
-    for (const part of typeNode.types) {
-      if (ts.isLiteralTypeNode(part) && ts.isStringLiteral(part.literal)) {
-        literals.push(part.literal.text);
-      }
-    }
-    if (literals.length > 0) return { kind: 'union', unionLiterals: literals };
-  }
-
-  if (ts.isArrayTypeNode(typeNode)) {
-    const elemType = typeNode.elementType;
-    if (ts.isTypeLiteralNode(elemType)) {
-      return { kind: 'array', fields: extractMembersToFields(elemType.members) };
-    }
-    if (ts.isTypeReferenceNode(elemType) && ts.isIdentifier(elemType.typeName)) {
-      return { kind: 'array', fields: localTypes.get(elemType.typeName.text) };
-    }
-    return { kind: 'array' };
-  }
-
-  if (ts.isTypeLiteralNode(typeNode)) {
-    return { kind: 'object', fields: extractMembersToFields(typeNode.members) };
-  }
-
-  if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
-    const refName = typeNode.typeName.text;
-    if (refName === 'Array') {
-      const inner = typeNode.typeArguments?.[0];
-      if (inner && ts.isTypeLiteralNode(inner)) {
-        return { kind: 'array', fields: extractMembersToFields(inner.members) };
-      }
-      if (inner && ts.isTypeReferenceNode(inner) && ts.isIdentifier(inner.typeName)) {
-        return { kind: 'array', fields: localTypes.get(inner.typeName.text) };
-      }
-      return { kind: 'array' };
-    }
-    if (localTypes.has(refName)) {
-      return { kind: 'object', fields: localTypes.get(refName) };
-    }
-  }
-
-  diagnostics.push({
-    code: 'UNSUPPORTED_PROP_ADVANCED',
-    severity: 'warning',
-    message: `Prop "${propName}" uses a complex type (${typeNode.getText()}); falling back to default placeholder.`,
-  });
-  return { kind: 'unsupported' };
-}
-
-function inferStateType(initArg: ts.Expression | undefined): StateModel['inferredType'] {
-  if (!initArg) return 'unknown';
-  if (ts.isStringLiteral(initArg) || ts.isNoSubstitutionTemplateLiteral(initArg)) return 'string';
-  if (ts.isNumericLiteral(initArg)) return 'number';
-  if (initArg.kind === ts.SyntaxKind.TrueKeyword || initArg.kind === ts.SyntaxKind.FalseKeyword) {
-    return 'boolean';
-  }
-  if (ts.isArrayLiteralExpression(initArg)) return 'array';
-  if (ts.isObjectLiteralExpression(initArg)) return 'object';
-  return 'unknown';
-}
-
-function analyzeJsxTree(
-  fnNode: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression,
-  props: PropModel[],
-  state: StateModel[],
-  hookBindings: HookBindingModel[],
-  diagnostics: Diagnostic[]
-): {
-  elements: ElementModel[];
-  interactions: InteractionModel[];
-  conditions: ConditionModel[];
-  lists: ListRenderModel[];
-} {
-  const elements: ElementModel[] = [];
-  const interactions: InteractionModel[] = [];
-  const conditions: ConditionModel[] = [];
-  const lists: ListRenderModel[] = [];
-  const propNames = new Set(props.map((p) => p.name));
-  const stateNames = new Set(state.map((s) => s.name));
-  const labelByForId = new Map<string, string>();
-
-  function collectLabels(node: ts.Node): void {
-    if (ts.isJsxElement(node)) {
-      const tag = node.openingElement.tagName.getText();
-      if (tag === 'label') {
-        const forAttr = getStringAttr(node.openingElement.attributes, 'htmlFor');
-        const labelText = extractDirectText(node.children);
-        if (forAttr && labelText) {
-          labelByForId.set(forAttr, labelText);
-        }
-      }
-    }
-    ts.forEachChild(node, collectLabels);
-  }
-
-  if (fnNode.body) collectLabels(fnNode.body);
-
-  function visit(node: ts.Node, wrappingLabel?: string): void {
-    if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
-      const opening = ts.isJsxElement(node) ? node.openingElement : node;
-      const tag = opening.tagName.getText();
-      const children = ts.isJsxElement(node) ? node.children : undefined;
-
-      const currentLabel =
-        tag === 'label' && children ? extractDirectText(children) ?? wrappingLabel : wrappingLabel;
-
-      const idAttr = getStringAttr(opening.attributes, 'id');
-      const ariaLabel = getStringAttr(opening.attributes, 'aria-label');
-      const placeholder = getStringAttr(opening.attributes, 'placeholder');
-      const inputType = getStringAttr(opening.attributes, 'type');
-      const resolvedLabel =
-        ariaLabel ?? (idAttr ? labelByForId.get(idAttr) : undefined) ?? wrappingLabel;
-
-      const textContent = children ? extractDirectText(children) : undefined;
-      const boundExpr = children ? extractBoundExpression(children) : undefined;
-      const rootBoundIdent = boundExpr?.split('.')[0];
-      const boundProp =
-        boundExpr && rootBoundIdent && propNames.has(rootBoundIdent) ? boundExpr : undefined;
-      const boundState = boundExpr && stateNames.has(boundExpr) ? boundExpr : undefined;
-
-      const disabledExpr = getExprAttr(opening.attributes, 'disabled');
-      const disabledProp = disabledExpr && propNames.has(disabledExpr) ? disabledExpr : undefined;
-      const disabledState =
-        disabledExpr && stateNames.has(disabledExpr) ? disabledExpr : undefined;
-
-      const role = mapTagToRole(tag, inputType);
-
-      if (role) {
-        elements.push({
-          tag,
-          role,
-          textContent,
-          labelText: resolvedLabel,
-          placeholder,
-          inputType,
-          boundProp,
-          boundState,
-          hasDisabledAttr: Boolean(disabledExpr || hasBooleanAttr(opening.attributes, 'disabled')),
-          disabledProp,
-          disabledState,
-        });
-      } else if (/^[a-z]/.test(tag) && !LAYOUT_TAGS.has(tag)) {
-        diagnostics.push({
-          code: 'UNSUPPORTED_ELEMENT_ADVANCED',
-          severity: 'warning',
-          message: `HTML element <${tag}> is outside standard element assertions.`,
-        });
-      }
-
-      for (const eventName of ['onClick', 'onChange', 'onSubmit'] as const) {
-        const handlerExpr = getExprAttr(opening.attributes, eventName);
-        if (handlerExpr) {
-          const cleanHandler = handlerExpr.replace(/^\(\)\s*=>\s*/, '').replace(/\(\)$/, '');
-          interactions.push({
-            event: eventName,
-            elementTag: tag,
-            elementText: textContent ?? resolvedLabel ?? placeholder,
-            handlerProp: propNames.has(cleanHandler) ? cleanHandler : undefined,
-          });
-        }
-      }
-
-      if (children) {
-        for (const child of children) visit(child, currentLabel);
-      }
-      return;
-    }
-
-    // Detect hook-driven error/loading UI inside JSX expressions
-    if (ts.isJsxExpression(node) && node.expression) {
-      const expr = node.expression;
-
-      // e.g., {loginMutation.error && <div>Failed to login...</div>}
-      if (
-        ts.isBinaryExpression(expr) &&
-        expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
-      ) {
-        const leftText = expr.left.getText();
-        for (const binding of hookBindings) {
-          if (
-            binding.assignedVar &&
-            (leftText === `${binding.assignedVar}.error` ||
-              leftText === `${binding.assignedVar}.isError`)
-          ) {
-            const branch = inspectJsxBranch(expr.right);
-            if (branch?.text) {
-              binding.errorText = branch.text;
-            }
-          }
-        }
-      }
-
-      // e.g., {loginMutation.isPending ? 'Signing in...' : 'Sign In'}
-      if (ts.isConditionalExpression(expr)) {
-        const condText = expr.condition.getText();
-        for (const binding of hookBindings) {
-          if (
-            binding.assignedVar &&
-            (condText === `${binding.assignedVar}.isPending` ||
-              condText === `${binding.assignedVar}.isLoading`)
-          ) {
-            if (ts.isStringLiteral(expr.whenTrue)) {
-              binding.loadingText = expr.whenTrue.text;
-            }
-          }
-        }
-      }
-    }
-
-    ts.forEachChild(node, (child) => visit(child, wrappingLabel));
-  }
+  };
 
   if (fnNode.body) visit(fnNode.body);
-
-  return { elements, interactions, conditions, lists };
-}
-
-function mapTagToRole(tag: string, inputType?: string): ElementModel['role'] | undefined {
-  if (/^h[1-6]$/.test(tag)) return 'heading';
-  if (tag === 'p') return 'paragraph';
-  if (tag === 'button' || tag === 'Button') return 'button';
-  if (tag === 'textarea' || tag === 'Textarea') return 'textbox';
-  if (tag === 'select' || tag === 'Select') return 'combobox';
-  if (tag === 'form') return 'form';
-  if (tag === 'input' || tag === 'Input') {
-    if (inputType === 'checkbox') return 'checkbox';
-    if (inputType === 'submit' || inputType === 'button') return 'button';
-    return 'textbox';
-  }
-  return undefined;
-}
-
-function getAttrName(attr: ts.JsxAttribute): string | undefined {
-  return ts.isIdentifier(attr.name) ? attr.name.text : undefined;
-}
-
-function getStringAttr(attrs: ts.JsxAttributes, name: string): string | undefined {
-  for (const prop of attrs.properties) {
-    if (ts.isJsxAttribute(prop) && getAttrName(prop) === name && prop.initializer) {
-      if (ts.isStringLiteral(prop.initializer)) return prop.initializer.text;
-      if (
-        ts.isJsxExpression(prop.initializer) &&
-        prop.initializer.expression &&
-        ts.isStringLiteral(prop.initializer.expression)
-      ) {
-        return prop.initializer.expression.text;
-      }
-    }
-  }
-  return undefined;
-}
-
-function getExprAttr(attrs: ts.JsxAttributes, name: string): string | undefined {
-  for (const prop of attrs.properties) {
-    if (ts.isJsxAttribute(prop) && getAttrName(prop) === name && prop.initializer) {
-      if (ts.isJsxExpression(prop.initializer) && prop.initializer.expression) {
-        return prop.initializer.expression.getText();
-      }
-    }
-  }
-  return undefined;
-}
-
-function hasBooleanAttr(attrs: ts.JsxAttributes, name: string): boolean {
-  return attrs.properties.some(
-    (prop) => ts.isJsxAttribute(prop) && getAttrName(prop) === name && !prop.initializer
-  );
-}
-
-function extractDirectText(children: ts.NodeArray<ts.JsxChild>): string | undefined {
-  const parts: string[] = [];
-  for (const child of children) {
-    if (ts.isJsxText(child)) {
-      const trimmed = child.getText().trim();
-      if (trimmed) parts.push(trimmed);
-    } else if (
-      ts.isJsxExpression(child) &&
-      child.expression &&
-      ts.isConditionalExpression(child.expression) &&
-      ts.isStringLiteral(child.expression.whenFalse)
-    ) {
-      parts.push(child.expression.whenFalse.text);
-    }
-  }
-  return parts.length > 0 ? parts.join(' ') : undefined;
-}
-
-function extractBoundExpression(children: ts.NodeArray<ts.JsxChild>): string | undefined {
-  for (const child of children) {
-    if (ts.isJsxExpression(child) && child.expression) {
-      if (ts.isIdentifier(child.expression)) return child.expression.text;
-      if (ts.isPropertyAccessExpression(child.expression)) return child.expression.getText();
-    }
-  }
-  return undefined;
-}
-
-function inspectJsxBranch(node: ts.Expression): { tag: string; text?: string } | null {
-  const unwrapped = ts.isParenthesizedExpression(node) ? node.expression : node;
-  if (ts.isJsxElement(unwrapped)) {
-    return {
-      tag: unwrapped.openingElement.tagName.getText(),
-      text: extractDirectText(unwrapped.children),
-    };
-  }
-  if (ts.isJsxSelfClosingElement(unwrapped)) {
-    return { tag: unwrapped.tagName.getText() };
-  }
-  return null;
+  return hookBindings;
 }

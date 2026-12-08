@@ -15,6 +15,10 @@ import { validateGeneratedTestSource } from '../../validation/generated-source-v
 import { resolveOutputTestPath } from '../../writer/output-path.js';
 import { safeWriteTestFile } from '../../writer/safe-write.js';
 import { analyzeAdvancedComponent } from '../../analyzer/advanced-analyzer.js';
+import { planAdvancedIntegrationScenarios } from '../../scenarios/advanced-integration-scenarios.js';
+import type { Diagnostic } from '../../model/diagnostic.js';
+import { loadTestProviders, type TestProviderDefinition } from '../../config/test-providers.js';
+import * as path from 'node:path';
 
 export interface CreateTestOptions {
   componentPath: string;
@@ -23,6 +27,8 @@ export interface CreateTestOptions {
   output?: string;
   dryRun?: boolean;
   force?: boolean;
+  /** ruckus.json holding `testProviders` (Advanced mode). Defaults to ./ruckus.json. */
+  configPath?: string;
 }
 
 export interface CreateTestResult {
@@ -117,25 +123,45 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
     };
   }
 
+  // Providers declared by the developer: only Advanced mode plans providers
+  let testProviders: TestProviderDefinition[] = [];
+  if (mode === 'advanced') {
+    const configPath = options.configPath ?? path.join(process.cwd(), 'ruckus.json');
+    const loaded = loadTestProviders(configPath);
+    if (loaded.diagnostics.length > 0) {
+      return {
+        exitCode: 1,
+        output: [
+          `Invalid "testProviders" in ${configPath}:`,
+          ...loaded.diagnostics.map((d) => `- [${d.code}] ${d.message}`),
+        ].join('\n'),
+      };
+    }
+    testProviders = loaded.providers;
+  }
+
   const componentModel =
     mode === 'advanced'
-      ? analyzeAdvancedComponent(parsed.sourceFile)
+      ? analyzeAdvancedComponent(parsed.sourceFile, { testProviders })
       : mode === 'intermediate'
         ? analyzeIntermediateComponent(parsed.sourceFile)
         : analyzeBasicComponent(parsed.sourceFile);
 
-  const outputPath = resolveOutputTestPath(parsed.resolvedPath, options.output);
+  const outputPath = resolveOutputTestPath(parsed.resolvedPath, options.output, type);
   const importPath = resolveComponentImportPath(outputPath, parsed.resolvedPath);
 
   const plan =
     mode === 'advanced'
-      ? planAdvancedScenarios(componentModel, importPath, type)
+      ? type === 'integration'
+        ? planAdvancedIntegrationScenarios(componentModel, importPath, outputPath)
+        : planAdvancedScenarios(componentModel, importPath, outputPath)
       : mode === 'intermediate'
-        ? planIntermediateScenarios(componentModel, importPath)
+        ? planIntermediateScenarios(componentModel, importPath, outputPath)
         : planBasicScenarios(componentModel, importPath);
 
+  const modeLabel = `${mode.charAt(0).toUpperCase()}${mode.slice(1)}`;
+
   if (!plan.testFileModel) {
-    const modeLabel = mode === 'intermediate' ? 'Intermediate' : 'Basic';
     const reasons = plan.diagnostics
       .filter((d) => d.severity === 'error')
       .map((d) => `- ${d.message}`)
@@ -146,7 +172,7 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
       output: [
         `Analyzing ${componentModel.name}...`,
         '',
-        `Component contains unsupported dependencies or patterns for ${modeLabel} mode.`,
+        `Component contains unsupported dependencies or patterns for ${modeLabel} mode (--type ${type}).`,
         'Automatic test generation was skipped.',
         reasons,
       ].join('\n'),
@@ -183,8 +209,9 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
   const lines = [
     `Analyzing ${componentModel.name}...`,
     '',
-    'Generated scenarios:',
+    `Generated scenarios (${modeLabel}, --type ${type}):`,
     scenarioSummary,
+    ...formatNotes(plan.testFileModel.skipped ?? [], plan.diagnostics),
     '',
     options.dryRun ? `Dry run preview (${outputPath}):` : 'Created:',
     options.dryRun ? generatedCode : outputPath,
@@ -196,4 +223,21 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
     generatedCode,
     outputPath,
   };
+}
+
+function formatNotes(
+  skipped: Array<{ title: string; reason: string }>,
+  diagnostics: Diagnostic[]
+): string[] {
+  const lines: string[] = [];
+  if (skipped.length > 0) {
+    lines.push('', 'Skipped scenarios:');
+    for (const s of skipped) lines.push(`- ${s.title}: ${s.reason}`);
+  }
+  const warnings = diagnostics.filter((d) => d.severity === 'warning');
+  if (warnings.length > 0) {
+    lines.push('', 'Warnings:');
+    for (const w of warnings) lines.push(`- [${w.code}] ${w.message}`);
+  }
+  return lines;
 }

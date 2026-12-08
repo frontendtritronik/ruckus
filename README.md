@@ -134,6 +134,133 @@ The structure of generated features is completely data-driven. To add new files,
 - Nested Structures: Use the "children" array to create folders inside folders.
 - File-Specific Naming (Override): You can force a specific file to use a different casing (e.g., React components using PascalCase) by adding the "naming" property, overriding the global project config. **Tentative**
 
+## Test Generator
+Generates Vitest + React Testing Library tests (`.spec.tsx`) for a React component.
+
+```bash
+ruckus create test <component-path> [--mode basic|intermediate|advanced] [--type unit|integration] [--output <path>] [--dry-run] [--force]
+```
+
+- `--mode` defaults to `basic` and `--type` defaults to `unit`. `--type integration` is only available with `--mode advanced`.
+- Existing files are never overwritten unless you pass `--force`. Use `--dry-run` to print the test without writing it.
+
+### Providers
+Many hooks only work inside a *provider*, a component higher up the tree that supplies what the hook reads. For example, `useQuery` needs a `QueryClientProvider` and `useNavigate` needs a router. Providers only matter in `--mode advanced`:
+
+- **Unit:** hooks are mocked, so most providers are not rendered. The exception is react-hook-form, which is always rendered for real.
+- **Integration:** hooks run for real inside real providers.
+
+#### Built-in providers
+These are handled without any configuration:
+
+| Package | Hooks | `--type unit` | `--type integration` |
+|---|---|---|---|
+| `@tanstack/react-query` | `useQuery`, `useMutation`, custom hooks that wrap them, `useQueryClient` | Hook mocked with a default result | Real `QueryClient` (`retry: false`, new for every test). Only the API function behind `queryFn`/`mutationFn` is mocked. |
+| `@tanstack/react-router` | `useNavigate`, `useParams`, ... | Hook mocked | Real test router with memory history |
+| `react-router` / `react-router-dom` | `useNavigate`, ... | Hook mocked | Real `<MemoryRouter>` |
+| `zustand` | Store hooks | Hook mocked with defaults based on field names | Real store, reset with `setState(getInitialState(), true)` before each test |
+| `react-i18next` | `useTranslation` | Mocked: `t(key)` returns the key; `i18n` has `language`, `resolvedLanguage` and `changeLanguage` | Same partial mock (translation is outside the test) |
+| `react-hook-form` | `useFormContext`, and `useController` / `useWatch` / `useFormState` / `useFieldArray` when the component doesn't call `useForm` itself | Real `<FormProvider>` around the component (hooks are not mocked) | Real `<FormProvider>` around the component |
+
+These packages need **no provider**. Their hooks run for real and produce no warning:
+- `@base-ui/react` (including subpaths such as `@base-ui/react/use-render`)
+- `@tanstack/react-table`
+- `@tanstack/react-virtual`
+- `react-dom`
+- `react-day-picker`
+- `sonner`
+- `i18next`
+- `lucide-react`
+- `react-hook-form`'s `useForm`
+
+If a component uses a hook from any other package, it runs unmocked and the generator prints a `PACKAGE_HOOK_NOT_REGISTERED` warning. If that hook needs a provider, declare it as described below.
+
+#### Declaring your own providers (`testProviders`)
+Any provider the generator doesn't know can be declared in the `testProviders` section of `ruckus.json`. This covers third-party SDKs, your app's own React Contexts, auth or feature-flag providers, theming, and so on. The generator then handles it the same way as a built-in provider.
+
+```json
+{
+  "testProviders": [
+    {
+      "name": "replit",
+      "module": "@replit/some-sdk",
+      "hooks": ["useReplitAuth"],
+      "imports": [
+        { "from": "@replit/some-sdk", "named": ["ReplitProvider"] },
+        { "from": "./src/test/replit-test-client", "named": ["createTestReplitClient", "resetReplit"] }
+      ],
+      "setup": "const replitClient = createTestReplitClient();",
+      "wrap": "<ReplitProvider client={replitClient}>{children}</ReplitProvider>",
+      "reset": "resetReplit();",
+      "unitDefault": "{ user: null, isLoggedIn: false, login: vi.fn() }"
+    }
+  ]
+}
+```
+
+| Field | Required | Type | Description |
+|---|---|---|---|
+| `module` | yes | string | Where the provider's hooks are imported from. It can be a package (`@replit/some-sdk`), a tsconfig alias (`@/auth/auth-context`), or a path relative to `ruckus.json` (`./src/auth/auth-context`). For project files, the entry matches however the component spells the import (relative path or alias). |
+| `name` | no | string | Label used in messages and generated comments. Defaults to `module`. It must be unique. |
+| `hooks` | no | string[] | The hooks that need this provider. If omitted, the entry covers every `use*` import from `module`. Hooks from `module` that are not listed are left alone. |
+| `imports` | no | `{ from, named?, default? }[]` | Imports the generated integration test needs for `setup`, `wrap` and `reset`. Each import needs `named` and/or `default`. Relative `from` paths are resolved from `ruckus.json` and rewritten for the test file's location. |
+| `setup` | no | string or string[] | Statements run inside `renderWithProviders()` before rendering, so they run again for every test. Use them to create a fresh client or store. Variables they declare can be used in `wrap`. |
+| `wrap` | no | string (JSX) | The provider JSX. `{children}` must appear exactly once and marks where the component goes. If omitted, nothing wraps the component (for hooks that only need `setup`, or none at all). |
+| `reset` | no | string or string[] | Statements added to `beforeEach`, to clear shared module-level state between tests. |
+| `unitDefault` | no | string, or `{ [hook]: string }` | The value the mocked hooks return in unit tests. Give one expression for all hooks, or one per hook. If omitted, the hooks return `{}` and a `TEST_PROVIDER_NO_UNIT_DEFAULT` warning is printed. |
+
+**What the generator does with an entry**
+- **`--type integration`**
+  - The component is wrapped in `wrap`, and the hooks run for real.
+  - Declared providers sit inside the router and query client, so they can use them.
+  - When there are several entries, the first is outermost.
+  - The generated helper looks like this:
+    ```tsx
+    async function renderWithProviders(ui: ReactElement) {
+      const queryClient = new QueryClient({ ... });
+      // replit
+      const replitClient = createTestReplitClient();
+      const wrapped = <ReplitProvider client={replitClient}>{ui}</ReplitProvider>;
+      return render(<QueryClientProvider client={queryClient}>{wrapped}</QueryClientProvider>);
+    }
+    ```
+- **`--type unit`:** the listed hooks are mocked with `vi.mock(module)` and return `unitDefault`. The provider itself is not rendered.
+- **`--mode basic` / `intermediate`:** the section is ignored.
+- **Built-in packages:** declared entries take precedence. For example, an entry for `react-i18next` with a real `I18nextProvider` replaces the built-in i18n mock.
+
+**Example: your app's own React Context**
+Without an entry, `--type integration` refuses this kind of component with `INTEGRATION_PROVIDER_UNKNOWN`.
+
+```json
+{
+  "testProviders": [
+    {
+      "name": "auth",
+      "module": "@/auth/auth-context",
+      "imports": [{ "from": "@/auth/auth-context", "named": ["AuthContext"] }],
+      "wrap": "<AuthContext.Provider value={{ userName: 'Ada', logout: () => {} }}>{children}</AuthContext.Provider>",
+      "unitDefault": "{ userName: 'Ada', logout: vi.fn() }"
+    }
+  ]
+}
+```
+
+**Validation**
+- `ruckus.json` is read from the directory where `ruckus` runs.
+- In `--mode advanced`, an invalid `testProviders` section stops generation and lists every problem with the code `TEST_PROVIDER_CONFIG_INVALID`. This catches:
+  - unknown keys (typos)
+  - a missing `module`
+  - `{children}` missing or repeated
+  - JSX or statements that don't parse
+  - names that aren't hooks
+  - duplicate names
+- The finished test file is also re-parsed before it is written.
+- Names in your snippets are not type-checked until the test runs. Keep helper code (fake clients, reset functions) in a test-only file of your project and import it with `imports`.
+
+**Limits**
+- The analyzer reads the target component and follows the custom hooks it imports. It does not read child components, so a provider needed only by a child component is not detected.
+- A component that calls `useContext(SomeContext)` directly cannot be matched by an entry. Wrap the context in a custom hook (`useAuth()`) and declare the module that exports it.
+
 ## Jenkins Automation for Renovate
 
 `ruckus renovate automate` opens a pull request that adds `Jenkinsfile.renovate` to your development branch. The file contains everything Jenkins needs: the cron trigger you chose in `init`, the Node.js 24 tool, and the Renovate settings. Nothing is committed to `main`, and no `renovate.json` is needed.
@@ -185,7 +312,7 @@ To use another tool name, edit the `tools` line in `Jenkinsfile.renovate` (or ch
 1. Dashboard > New Item. Enter a name (for example `renovate-pipeline`), choose **Pipeline**, click OK.
 2. Under Pipeline, set Definition to **Pipeline script from SCM** and SCM to **Git**.
 3. Repository URL: the target repository (for example `https://gitlab.com/group/project`). For a private repository, Jenkins needs a **clone credential**, see "Clone credential for private repositories" below. Without it the URL field shows `Failed to connect to repository ... HTTP Basic: Access denied`.
-4. Branches to build: `*/chore/jenkins-renovate` (so you can test before merging the PR).
+4. Branches to build: `*/dev` (or your preferred target branch).
 5. Script Path: exactly `Jenkinsfile.renovate`.
 6. Save.
 
