@@ -3,11 +3,25 @@ import { RenovateSettings, loadConfig } from '../config';
 import { getSecureToken } from '../credentials';
 import { logger } from '../logger';
 import { RENOVATE_PACKAGE, RENOVATE_TIMEZONE, buildRenovateEnv } from '../renovate';
+import { apiBaseUrl, isGitHubDotCom } from '../providers/api-base';
 
 export const WORKING_BRANCH = 'chore/jenkins-renovate';
 // Name of the NodeJS tool (Node.js 24) that must exist in Jenkins: Manage Jenkins > Tools > NodeJS installations
 export const JENKINS_NODEJS_TOOL = 'nodejs24';
+// Jenkins 'Secret text' credential IDs the generated Jenkinsfile expects
+export const JENKINS_TOKEN_CREDENTIAL = 'renovate-token-id';
+// Optional read-only github.com token. Renovate uses it to fetch release notes/changelogs for PRs when the
+// repository is not on github.com (on github.com the provider token already covers this).
+export const GITHUB_COM_TOKEN_CREDENTIAL = 'github-com-token-id';
 const FILE_NAME = 'Jenkinsfile.renovate';
+/**
+ * The Ruckus version Jenkins installs: its own copy, never the application's devDependency.
+ * TODO(release): point at the release tag once Ruckus Renovate v2 is released.
+ */
+export const RUCKUS_GIT_REF = 'renovateV2';
+export const RUCKUS_PACKAGE_SPEC = `git+https://github.com/frontendtritronik/ruckus.git#${RUCKUS_GIT_REF}`;
+/** Where the Prepare stage installs it, relative to the Jenkins workspace */
+export const RUCKUS_BIN = '.ruckus/cli/node_modules/.bin/ruckus';
 
 // Helper to generate the headers based on the provider
 export function getAuthHeaders(provider: string, token: string): Record<string, string> {
@@ -79,12 +93,12 @@ async function fetchAllBranches(provider: string, host: string, repoTarget: stri
     let pageQuery = (page: number) => `per_page=100&page=${page}`;
 
     if (provider === 'github') {
-        baseUrl = `https://api.github.com/repos/${repoTarget}/branches`;
+        baseUrl = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/branches`;
     } else if (provider === 'gitea') {
-        baseUrl = `https://${host}/api/v1/repos/${repoTarget}/branches`;
+        baseUrl = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/branches`;
         pageQuery = (page) => `limit=50&page=${page}`;
     } else if (provider === 'gitlab') {
-        baseUrl = `https://${host}/api/v4/projects/${encodedRepo}/repository/branches`;
+        baseUrl = `${apiBaseUrl(provider, host)}/projects/${encodedRepo}/repository/branches`;
     } else {
         handleError(`Unsupported provider '${provider}'.`);
     }
@@ -175,12 +189,12 @@ export async function listRenovatePullRequests(provider: string, host: string, r
     let pageQuery = (page: number) => `state=open&per_page=100&page=${page}`;
 
     if (provider === 'github') {
-        baseUrl = `https://api.github.com/repos/${repoTarget}/pulls`;
+        baseUrl = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/pulls`;
     } else if (provider === 'gitea') {
-        baseUrl = `https://${host}/api/v1/repos/${repoTarget}/pulls`;
+        baseUrl = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/pulls`;
         pageQuery = (page) => `state=open&limit=50&page=${page}`;
     } else if (provider === 'gitlab') {
-        baseUrl = `https://${host}/api/v4/projects/${encodedRepo}/merge_requests`;
+        baseUrl = `${apiBaseUrl(provider, host)}/projects/${encodedRepo}/merge_requests`;
         pageQuery = (page) => `state=opened&per_page=100&page=${page}`;
     } else {
         return [];
@@ -240,15 +254,15 @@ export async function checkIdempotency(provider: string, host: string, repoTarge
     let fileCheckUrl = '';
 
     if (provider === 'github') {
-        branchCheckUrl = `https://api.github.com/repos/${repoTarget}/branches/${WORKING_BRANCH}`;
-        fileCheckUrl = `https://api.github.com/repos/${repoTarget}/contents/${FILE_NAME}?ref=${devBranch}`;
+        branchCheckUrl = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/branches/${WORKING_BRANCH}`;
+        fileCheckUrl = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/contents/${FILE_NAME}?ref=${devBranch}`;
     } else if (provider === 'gitea') {
-        branchCheckUrl = `https://${host}/api/v1/repos/${repoTarget}/branches/${WORKING_BRANCH}`;
-        fileCheckUrl = `https://${host}/api/v1/repos/${repoTarget}/contents/${FILE_NAME}?ref=${devBranch}`;
+        branchCheckUrl = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/branches/${WORKING_BRANCH}`;
+        fileCheckUrl = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/contents/${FILE_NAME}?ref=${devBranch}`;
     } else if (provider === 'gitlab') {
         const encodedWorkingBranch = encodeURIComponent(WORKING_BRANCH);
-        branchCheckUrl = `https://${host}/api/v4/projects/${encodedRepo}/repository/branches/${encodedWorkingBranch}`;
-        fileCheckUrl = `https://${host}/api/v4/projects/${encodedRepo}/repository/files/${encodedFile}?ref=${devBranch}`;
+        branchCheckUrl = `${apiBaseUrl(provider, host)}/projects/${encodedRepo}/repository/branches/${encodedWorkingBranch}`;
+        fileCheckUrl = `${apiBaseUrl(provider, host)}/projects/${encodedRepo}/repository/files/${encodedFile}?ref=${devBranch}`;
     }
 
     const state: IdempotencyState = { branchExists: false, fileExists: false };
@@ -283,11 +297,11 @@ export async function deleteBranch(provider: string, host: string, repoTarget: s
     let url = '';
 
     if (provider === 'github') {
-        url = `https://api.github.com/repos/${repoTarget}/git/refs/heads/${branch}`;
+        url = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/git/refs/heads/${branch}`;
     } else if (provider === 'gitea') {
-        url = `https://${host}/api/v1/repos/${repoTarget}/branches/${branch}`;
+        url = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/branches/${branch}`;
     } else if (provider === 'gitlab') {
-        url = `https://${host}/api/v4/projects/${encodedRepo}/repository/branches/${encodeURIComponent(branch)}`;
+        url = `${apiBaseUrl(provider, host)}/projects/${encodedRepo}/repository/branches/${encodeURIComponent(branch)}`;
     }
 
     const response = await fetch(url, { method: 'DELETE', headers });
@@ -306,13 +320,13 @@ export async function createBranch(provider: string, host: string, repoTarget: s
     let body: any = {};
 
     if (provider === 'github') {
-        url = `https://api.github.com/repos/${repoTarget}/git/refs`;
+        url = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/git/refs`;
         body = { ref: `refs/heads/${WORKING_BRANCH}`, sha: devSha };
     } else if (provider === 'gitea') {
-        url = `https://${host}/api/v1/repos/${repoTarget}/branches`;
+        url = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/branches`;
         body = { new_branch_name: WORKING_BRANCH, old_ref_name: devBranch };
     } else if (provider === 'gitlab') {
-        url = `https://${host}/api/v4/projects/${encodedRepo}/repository/branches`;
+        url = `${apiBaseUrl(provider, host)}/projects/${encodedRepo}/repository/branches`;
         body = { branch: WORKING_BRANCH, ref: devBranch };
     }
 
@@ -331,37 +345,121 @@ function groovyEscape(value: string): string {
     return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
+/**
+ * The gated pipeline (Ruckus Renovate v2). Every step is a plain 'sh' step, like v1, so it runs on the
+ * same agents. Order per run:
+ *   Prepare         install Ruckus, check Node.js / git / npm / Trivy, probe the optional github.com token
+ *   Renovate (1)    create and update renovate/* branches; no PRs yet (prCreation 'status-success')
+ *   Check           ruckus renovate validate: impact, CVE delta, app validation -> 3 commit statuses
+ *   Renovate (2)    Renovate opens PRs for branches whose statuses are all green (up to prHourlyLimit)
+ *   Publish         ruckus renovate publish: PRs for developer-fixed branches, labels, report comments
+ */
 export function generateJenkinsfile(provider: string, repoTarget: string, host: string, devBranchName: string, settings: RenovateSettings): string {
-    // Same environment 'ruckus renovate check' uses, so both target the same branch with the same settings
-    const env = buildRenovateEnv({ provider, host, baseBranch: devBranchName, settings });
+    if (!/^[\w.-]+(\/[\w.-]+)+$/.test(repoTarget)) throw new Error(`Unexpected repository path '${repoTarget}'.`);
+
+    const env: Record<string, string> = {
+        ...buildRenovateEnv({ provider, host, baseBranch: devBranchName, settings, prCreation: 'status-success' }),
+        RUCKUS_PACKAGE: RUCKUS_PACKAGE_SPEC,
+        RUCKUS: RUCKUS_BIN,
+        RUCKUS_REPO_URL: `https://${host}/${repoTarget}`,
+        RUCKUS_BASE_BRANCH: devBranchName
+    };
     const envLines = Object.entries(env)
         .map(([key, value]) => `        ${key} = '${groovyEscape(value)}'`)
         .join('\n');
 
     // Jenkins evaluates the cron in the controller's timezone unless the spec starts with a TZ= line
     const cronSpec = `TZ=${RENOVATE_TIMEZONE}\\n${groovyEscape(settings.cron)}`;
+    // github.com repositories: the Renovate token also reads release notes, no extra credential
+    const optionalToken = !(provider === 'github' && isGitHubDotCom(host));
+    const renovate = `sh \'\'\'
+                    if [ "$DRY_RUN" = "true" ]; then export RENOVATE_DRY_RUN=full; fi
+                    npx --yes ${RENOVATE_PACKAGE} ${repoTarget}
+                \'\'\'`;
+    const wrap = (step: string) => optionalToken ? `withGithubComToken {\n                    ${step}\n                }` : step;
+    const dryRunFlag = '$([ "$DRY_RUN" = "true" ] && echo --dry-run)';
 
-    return `// Generated by 'ruckus renovate automate'. Renovate runs without onboarding;
-// all of its settings are in the environment block below, nothing is read from the repository.
+    return `// Generated by 'ruckus renovate automate' (gated pipeline). Do not edit by hand: run 'automate' again.
+// Renovate runs without onboarding; all settings are in the environment block, nothing is read from the repository.
+// Renovate opens a PR only after Ruckus has posted three green statuses on the branch:
+// ruckus/dependency-impact, ruckus/cve-delta and ruckus/application. Reports are archived as build artifacts.
+${optionalToken ? `
+// Runs the steps with the optional read-only github.com token (release notes), if that credential exists
+def withGithubComToken(Closure body) {
+    if (env.HAS_GITHUB_COM_TOKEN == 'true') {
+        withCredentials([string(credentialsId: '${GITHUB_COM_TOKEN_CREDENTIAL}', variable: 'RENOVATE_GITHUB_COM_TOKEN')]) { body() }
+    } else {
+        body()
+    }
+}
+` : ''}
 pipeline {
     agent any
     tools { nodejs '${groovyEscape(JENKINS_NODEJS_TOOL)}' }
     triggers { cron('${cronSpec}') }
+    options {
+        disableConcurrentBuilds()
+        timeout(time: 4, unit: 'HOURS')
+    }
+    parameters {
+        booleanParam(name: 'DRY_RUN', defaultValue: false, description: 'Check everything, but change nothing: no branches, statuses, PRs or comments.')
+    }
     environment {
-        RENOVATE_TOKEN = credentials('renovate-token-id')
+        RENOVATE_TOKEN = credentials('${JENKINS_TOKEN_CREDENTIAL}')
 ${envLines}
     }
     stages {
-        stage('Run Renovate') {
+        stage('Prepare') {
             steps {
                 sh 'node --version'
                 sh 'npx --yes ${RENOVATE_PACKAGE} --version'
-                sh 'npx --yes ${RENOVATE_PACKAGE} ${repoTarget}'
+                sh 'npm install --no-save --no-package-lock --no-audit --no-fund --prefix .ruckus/cli "$RUCKUS_PACKAGE"'
+                sh '"$RUCKUS" renovate prepare'${optionalToken ? `
+                script {
+                    env.HAS_GITHUB_COM_TOKEN = 'true'
+                    try {
+                        withCredentials([string(credentialsId: '${GITHUB_COM_TOKEN_CREDENTIAL}', variable: 'RENOVATE_GITHUB_COM_TOKEN')]) {}
+                    } catch (err) {
+                        env.HAS_GITHUB_COM_TOKEN = 'false'
+                        echo "WARNING: Jenkins credential '${GITHUB_COM_TOKEN_CREDENTIAL}' not found. Running without a github.com token: PRs and reports may miss release notes."
+                    }
+                }` : ''}
+            }
+        }
+        stage('Renovate: update branches') {
+            steps {
+                ${wrap(renovate)}
+            }
+        }
+        stage('Ruckus: check branches') {
+            steps {
+                ${wrap(`sh '"$RUCKUS" renovate validate ${dryRunFlag}'`)}
+            }
+        }
+        stage('Renovate: open PRs') {
+            steps {
+                ${wrap(renovate)}
+            }
+        }
+        stage('Ruckus: publish') {
+            steps {
+                sh '"$RUCKUS" renovate publish ${dryRunFlag}'
             }
         }
     }
-}`;
+    post {
+        always {
+            archiveArtifacts artifacts: 'ruckus-reports/**', allowEmptyArchive: true
+        }
+    }
 }
+`;
+}
+
+/**
+ * Runs Renovate with the optional github.com token when the Jenkins credential exists, and without it
+ * (plus a warning in the build log) when it does not. A missing credential must not fail the build.
+ */
 
 export async function pushFileViaAPI(provider: string, host: string, repoTarget: string, content: string, headers: Record<string, string>, existingFileSha?: string, fileExists = false) {
     const encodedRepo = encodeURIComponent(repoTarget);
@@ -381,13 +479,13 @@ export async function pushFileViaAPI(provider: string, host: string, repoTarget:
     }
 
     if (provider === 'github') {
-        url = `https://api.github.com/repos/${repoTarget}/contents/${FILE_NAME}`;
+        url = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/contents/${FILE_NAME}`;
         body.branch = WORKING_BRANCH;
     } else if (provider === 'gitea') {
-        url = `https://${host}/api/v1/repos/${repoTarget}/contents/${FILE_NAME}`;
+        url = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/contents/${FILE_NAME}`;
         body.branch = WORKING_BRANCH;
     } else if (provider === 'gitlab') {
-        url = `https://${host}/api/v4/projects/${encodedRepo}/repository/files/${encodedFile}`;
+        url = `${apiBaseUrl(provider, host)}/projects/${encodedRepo}/repository/files/${encodedFile}`;
         body.branch = WORKING_BRANCH;
         body.encoding = 'base64';
         body.commit_message = body.message;
@@ -412,17 +510,17 @@ export async function createPullRequest(provider: string, host: string, repoTarg
     };
 
     if (provider === 'github') {
-        url = `https://api.github.com/repos/${repoTarget}/pulls`;
+        url = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/pulls`;
         body.head = WORKING_BRANCH;
         body.base = devBranch;
         body.body = body.description;
     } else if (provider === 'gitea') {
-        url = `https://${host}/api/v1/repos/${repoTarget}/pulls`;
+        url = `${apiBaseUrl(provider, host)}/repos/${repoTarget}/pulls`;
         body.head = WORKING_BRANCH;
         body.base = devBranch;
         body.body = body.description;
     } else if (provider === 'gitlab') {
-        url = `https://${host}/api/v4/projects/${encodedRepo}/merge_requests`;
+        url = `${apiBaseUrl(provider, host)}/projects/${encodedRepo}/merge_requests`;
         body.source_branch = WORKING_BRANCH;
         body.target_branch = devBranch;
     }

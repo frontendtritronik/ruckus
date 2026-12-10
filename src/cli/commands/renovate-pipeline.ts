@@ -1,0 +1,175 @@
+/**
+ * Commands of the gated Jenkins pipeline (Ruckus Renovate v2):
+ *   ruckus renovate prepare    check the agent: Node.js, git, npm, Trivy
+ *   ruckus renovate validate   run the three gates on every renovate/* branch, post 'ruckus/*' statuses
+ *   ruckus renovate publish    open PRs for fixed branches, label PRs, post the report comments
+ *
+ * Common options: --provider, --repo-url, --base, --work <dir>, --reports <dir>, --dry-run
+ * validate only:  --branch <name> (repeatable), --revalidate, --no-registry, --no-release-notes,
+ *                 --timeout <minutes>, --trivy <path>
+ */
+import { spawnSync } from 'child_process';
+import { logger } from '../../core/logger';
+import { createProviderClient } from '../../core/providers/client';
+import { RENOVATE_MIN_NODE, nodeVersionError } from '../../core/renovate';
+import { npmViewFetcher } from '../../core/renovate/impact/manifest-diff';
+import { PipelineArgs, PipelineContext, resolvePipelineContext } from '../../core/renovate/pipeline/context';
+import { CandidateResult, readResults, validateCandidates } from '../../core/renovate/pipeline/gate';
+import { publishResults } from '../../core/renovate/pipeline/publish';
+import { RepoWorkspace, remoteBranchExists } from '../../core/renovate/pipeline/workspace';
+import { GitHubReleaseSource } from '../../core/renovate/release/github-releases';
+import { trivyVersion } from '../../core/renovate/security/trivy';
+import { githubComToken } from './renovate-analyze';
+
+export interface PipelineCliArgs extends PipelineArgs {
+    branches: string[];
+    revalidate: boolean;
+    registry: boolean;
+    releaseNotes: boolean;
+    timeoutMinutes?: number;
+    trivy?: string;
+}
+
+const VALUE_OPTIONS: Record<string, keyof PipelineCliArgs> = {
+    '--provider': 'provider', '--repo-url': 'repoUrl', '--base': 'base', '--work': 'work', '--reports': 'reports', '--trivy': 'trivy'
+};
+
+export function parsePipelineArgs(args: string[]): PipelineCliArgs {
+    const parsed: PipelineCliArgs = { branches: [], revalidate: false, registry: true, releaseNotes: true, dryRun: false };
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+        const flags: Record<string, () => void> = {
+            '--dry-run': () => { parsed.dryRun = true; },
+            '--revalidate': () => { parsed.revalidate = true; },
+            '--no-registry': () => { parsed.registry = false; },
+            '--no-release-notes': () => { parsed.releaseNotes = false; }
+        };
+        if (flags[arg]) { flags[arg]!(); continue; }
+        const value = args[i + 1];
+        if (arg !== '--branch' && arg !== '--timeout' && !VALUE_OPTIONS[arg]) throw new Error(`Unknown option '${arg}'.`);
+        if (!value || value.startsWith('--')) throw new Error(`Option ${arg} needs a value.`);
+        i++;
+        if (arg === '--branch') parsed.branches.push(value);
+        else if (arg === '--timeout') {
+            const minutes = Number(value);
+            if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('--timeout needs a number of minutes.');
+            parsed.timeoutMinutes = minutes;
+        } else {
+            (parsed as unknown as Record<string, string>)[VALUE_OPTIONS[arg]!] = value;
+        }
+    }
+    return parsed;
+}
+
+/** GitHub release notes token: the Renovate token itself when the repository is on github.com. */
+function releaseNotesToken(context: PipelineContext): string | undefined {
+    return githubComToken() ?? (context.provider === 'github' && context.host.toLowerCase() === 'github.com' ? context.token : undefined);
+}
+
+function toolVersion(command: string): string | null {
+    const result = spawnSync(command, { shell: true, encoding: 'utf-8', windowsHide: true });
+    return result.status === 0 ? (result.stdout ?? '').trim().split(/\r?\n/)[0] ?? '' : null;
+}
+
+export function runPrepare(args: PipelineCliArgs): number {
+    console.log('\nChecking this agent for the Ruckus Renovate pipeline:');
+    let ok = true;
+    const row = (good: boolean, name: string, detail: string) => {
+        console.log(`   [${good ? '✓' : '✗'}] ${name.padEnd(8)} ${detail}`);
+        if (!good) ok = false;
+    };
+
+    const nodeError = nodeVersionError();
+    row(!nodeError, 'Node.js', nodeError ?? `${process.versions.node} (needs ${RENOVATE_MIN_NODE}+)`);
+
+    const git = toolVersion('git --version');
+    const gitVersion = git?.match(/(\d+)\.(\d+)/);
+    const gitOk = !!gitVersion && (Number(gitVersion[1]) > 2 || (Number(gitVersion[1]) === 2 && Number(gitVersion[2]) >= 31));
+    row(gitOk, 'git', git ? `${git}${gitOk ? '' : ' (needs 2.31 or newer)'}` : 'not found on PATH');
+
+    const npm = toolVersion('npm --version');
+    row(!!npm, 'npm', npm ?? 'not found on PATH');
+
+    const trivy = trivyVersion(args.trivy);
+    row(!!trivy, 'Trivy', trivy ?? "not found. Ask the Jenkins administrator to install Trivy on this agent (README > Jenkins Automation for Renovate > Step 1b), or pass --trivy <path>.");
+
+    // In Jenkins the repository and base branch are known; locally this is skipped without settings
+    let context: PipelineContext | null = null;
+    try {
+        context = resolvePipelineContext(args);
+    } catch {
+        console.log('   [i] Repo     not checked (no repository settings; Jenkins sets them)');
+    }
+    if (context) {
+        let exists = false;
+        let error = '';
+        try {
+            exists = remoteBranchExists({ repoUrl: context.repoUrl, provider: context.provider, token: context.token, branch: context.baseBranch });
+        } catch (e) {
+            error = (e as Error).message.split('\n').find(line => /fatal|error/i.test(line)) ?? 'git ls-remote failed';
+        }
+        row(exists, 'Repo', exists
+            ? `${context.repo}, branch '${context.baseBranch}' found`
+            : error
+                ? `cannot reach ${context.repo}: ${error.replace(/Basic \S+/g, 'Basic ***')}. Check the network and the '${'renovate-token-id'}' credential.`
+                : `branch '${context.baseBranch}' does not exist in ${context.repo}. Renovate is not started, because it would close every Renovate PR. Run 'ruckus renovate automate' again after renaming the development branch.`);
+    }
+
+    const yarn = toolVersion('yarn --version');
+    console.log(`   [i] Yarn     ${yarn ? yarn : 'not installed (Yarn v1 projects use npx yarn@1.22.22)'}`);
+
+    if (ok) logger.success('Agent is ready.');
+    else logger.error('Agent is not ready: fix the items marked [✗].');
+    return ok ? 0 : 1;
+}
+
+function printResults(results: CandidateResult[]): void {
+    if (!results.length) return;
+    console.log('\nSummary:');
+    for (const r of results) {
+        const statuses = r.decision.statuses.map(s => `${s.context.replace('ruckus/', '')}=${s.state === 'success' ? 'green' : 'red'}`).join(' ');
+        console.log(`   ${r.decision.decision.padEnd(13)} ${r.branch} (${statuses})`);
+    }
+}
+
+export async function runValidate(args: PipelineCliArgs): Promise<number> {
+    const context = resolvePipelineContext(args);
+    const client = createProviderClient({ provider: context.provider, host: context.host, repo: context.repo, token: context.token });
+    const workspace = new RepoWorkspace({ root: context.workRoot, repoUrl: context.repoUrl, provider: context.provider, token: context.token, baseBranch: context.baseBranch });
+    if (context.dryRun) logger.warning('Dry run: checks run, but no statuses are posted.');
+
+    const results = await validateCandidates({
+        context,
+        client,
+        workspace,
+        // The project's own .npmrc (Jenkins workspace = checkout of the development branch) applies
+        fetchManifest: args.registry ? npmViewFetcher({ cwd: process.cwd() }) : null,
+        releaseSource: args.releaseNotes ? new GitHubReleaseSource({ token: releaseNotesToken(context) }) : null,
+        trivyExecutable: args.trivy,
+        revalidate: args.revalidate,
+        only: args.branches,
+        timeoutMs: args.timeoutMinutes ? args.timeoutMinutes * 60_000 : undefined,
+        log: message => console.log(message)
+    });
+    printResults(results);
+    console.log(`\nReports: ${context.reportsDir}`);
+    const unposted = results.filter(r => !context.dryRun && !r.statusesPosted);
+    if (unposted.length) {
+        logger.error(`Statuses could not be posted for ${unposted.length} branch(es); Renovate cannot open their PRs. Check the token's permissions.`);
+        return 1;
+    }
+    return 0;
+}
+
+export async function runPublish(args: PipelineCliArgs): Promise<number> {
+    const context = resolvePipelineContext(args);
+    const client = createProviderClient({ provider: context.provider, host: context.host, repo: context.repo, token: context.token });
+    const results = readResults(context.reportsDir);
+    if (!results.length) logger.warning(`No results in ${context.reportsDir}. Run 'ruckus renovate validate' first.`);
+    const { rows } = await publishResults({ context, client, results, log: message => console.log(message) });
+    if (rows.length) {
+        console.log('\nPull requests:');
+        for (const r of rows) console.log(`   ${r.decision.padEnd(13)} ${r.branch.padEnd(40)} ${r.pr.padEnd(6)} ${r.action}`);
+    }
+    return 0;
+}

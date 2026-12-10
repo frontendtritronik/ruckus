@@ -71,6 +71,61 @@ export function cronError(expression: string): string | null {
     return null;
 }
 
+// Approximate number of values a field matches (overlapping comma terms are counted twice; fine for a warning)
+function countFieldValues(value: string, field: { min: number; max: number }): number {
+    let total = 0;
+    for (const term of value.split(',')) {
+        const m = term.match(TERM);
+        if (!m) return 1;
+        const [, base, hFrom, hTo, from, to, step] = m;
+
+        let lo = field.min;
+        let hi = field.max;
+        let single = false;
+        if (base === '*') {
+            // full range
+        } else if (base?.startsWith('H')) {
+            if (hFrom !== undefined) { lo = Number(hFrom); hi = Number(hTo); }
+            single = step === undefined;
+        } else {
+            lo = Number(from);
+            if (to !== undefined) hi = Number(to);
+            else single = step === undefined;
+        }
+
+        if (single) total += 1;
+        else if (step !== undefined) total += Math.floor((hi - lo) / Number(step)) + 1;
+        else total += hi - lo + 1;
+    }
+    return total;
+}
+
+/** How many times per day (on the days it runs) a cron expression fires, or null when it cannot tell. */
+export function runsPerDay(expression: string): number | null {
+    const cron = expression.trim();
+    if (cron === '@hourly') return 24;
+    if (cron.startsWith('@')) return ALIASES.includes(cron) ? 1 : null;
+    if (cronError(cron)) return null;
+
+    const [minute = '', hour = ''] = cron.split(/\s+/);
+    return countFieldValues(minute, FIELDS[0]!) * countFieldValues(hour, FIELDS[1]!);
+}
+
+// More often than every 6 hours. Each gated run scans and builds every candidate, so frequent runs can queue up.
+export const FREQUENT_RUNS_PER_DAY = 4;
+
+/**
+ * A warning when the schedule runs more often than every 6 hours, otherwise null.
+ * It is advice only: the user decides.
+ */
+export function cronFrequencyWarning(expression: string): string | null {
+    const runs = runsPerDay(expression);
+    if (runs === null || runs <= FREQUENT_RUNS_PER_DAY) return null;
+    return `This schedule runs about ${runs} times a day. Each Jenkins run checks every Renovate branch ` +
+        '(Trivy scan plus install, test and build), so a run can take longer than the gap between runs and builds will queue up. ' +
+        'A daily schedule is recommended.';
+}
+
 /** Parses 'HH:MM' (24h). Returns null when the input is not a valid time. */
 export function parseTime(input: string): { hour: number; minute: number } | null {
     const m = input.trim().match(/^([01]?\d|2[0-3]):([0-5]\d)$/);

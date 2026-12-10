@@ -56,12 +56,16 @@ Now you can run commands like: `npm run ruckus info`
 - `ruckus inspect component <component-path>` : Inspect a TSX component and output its analyzed model
 
 ### Renovate Tools for Dependency Management
-- `ruckus renovate init` : Save the target repository, credential and Renovate settings (PR creation, automerge, Jenkins schedule) to `ruckus.json`. Nothing is pushed to the repository.
+- `ruckus renovate init` : Save the target repository, credential and Renovate settings (Jenkins schedule, maximum open branches, maximum new PRs per run) to `ruckus.json`. Nothing is pushed to the repository. Renovate always opens PRs by itself and never automerges, so neither is asked.
 - `ruckus renovate check` : Run Renovate on demand against the repository's development branch (`dev`, `develop` or `development`) using the settings from `init`. No onboarding and no files are pushed.
-- `ruckus renovate automate` : Open a PR that adds `Jenkinsfile.renovate` (cron trigger + the same Renovate settings) to the development branch
+- `ruckus renovate automate` : Open a PR that adds `Jenkinsfile.renovate` (cron trigger, the same Renovate settings, and the Ruckus security checks) to the development branch
 - `ruckus renovate info` : Display Renovate-specific configuration info
+- `ruckus renovate analyze` : Dependency impact report for a Renovate branch (run it inside a clone, on the branch). See "Dependency impact report" below.
+- `ruckus renovate prepare` / `validate` / `publish` : The steps the Jenkins job runs. You normally don't run them yourself; see "How the Jenkins job decides" below.
 
-`check` runs the latest Renovate on your machine, which needs Node.js 24 or newer (the command stops with a clear message otherwise). The Jenkins job gets Node.js 24 from the `nodejs24` tool (see below).
+`check` and the Jenkins job run a pinned Renovate version (currently `renovate@45.25.3`), which needs Node.js 24.22.3 or newer (the command stops with a clear message otherwise). The Jenkins job gets Node.js 24 from the `nodejs24` tool (see below).
+
+Self-hosted servers (GitLab, Gitea, GitHub Enterprise) are supported: the API address is taken from the repository URL you give `init`.
 
 `check` and `automate` pick the target branch with the same algorithm (`dev`, then `develop`, then `development`, then the first branch starting with `dev`) and fail with a clear message when no such branch exists. Renovate never reads a `renovate.json` from the repository in this setup: the settings travel as environment variables, so nothing is committed to `main`.
 
@@ -82,6 +86,22 @@ You can customize the CLI behavior for your specific project by creating a \`ruc
 }
 ```
 Supported naming strategies: kebab-case, camelCase, PascalCase, snake_case.
+
+`ruckus renovate init` adds a `renovate` block:
+```json
+{
+  "renovateProvider": "gitlab",
+  "renovateRepoUrl": "https://gitlab.com/group/project",
+  "renovate": {
+    "cron": "59 23 * * *",
+    "branchLimit": 10,
+    "prHourlyLimit": 2
+  }
+}
+```
+`branchLimit` is the maximum number of open Renovate branches and `prHourlyLimit` the maximum number of new PRs per hour (per run for a daily schedule). Older files that still contain `autoPr` or `autoMerge` keep working: those keys are ignored and removed the next time `init` saves.
+
+Renovate commits as `Ruckus Renovate Bot <renovate-bot@ruckus.local>`, not as the token owner. This is what lets a developer push a fix to a `renovate/*` branch without Renovate overwriting it (see "Fixing a blocked update" below). You normally don't need to change it. If your Git server only accepts commits from known email addresses (for example a GitLab push rule), add `"gitAuthor": "Name <email>"` to the `renovate` block with an allowed address that **no developer uses**, then run `ruckus renovate automate` again. `init` keeps this key.
 
 To configure rules' in `ruckus check convention`, add this block in \`ruckus.json\` file:
 ```json
@@ -261,9 +281,49 @@ Without an entry, `--type integration` refuses this kind of component with `INTE
 - The analyzer reads the target component and follows the custom hooks it imports. It does not read child components, so a provider needed only by a child component is not detected.
 - A component that calls `useContext(SomeContext)` directly cannot be matched by an entry. Wrap the context in a custom hook (`useAuth()`) and declare the module that exports it.
 
+## Dependency impact report
+
+`ruckus renovate analyze` explains what a Renovate branch changes and whether your code uses it. The Jenkins pipeline runs it for every Renovate branch; you can also run it yourself:
+
+```bash
+git fetch origin
+git checkout renovate/axios-1.x
+ruckus renovate analyze --output impact-report   # writes dependency-impact.md and .json
+```
+
+It compares the branch with the commit where it split off your development branch (`dev`, `develop`, `development`, or `--base <branch>`), so changes merged into dev in the meantime are not counted. Both commits are read from git; nothing is checked out or changed.
+
+For every changed dependency it reports:
+
+- the old and new version and the update type (major, minor, patch, ...);
+- which of the package's exports your code uses and exactly where (file, line, column, and whether it's a call, a JSX element or a type), found with the TypeScript compiler; also `.js`, `.jsx` and the `<script>` blocks of `.vue` / `.svelte` files, and `package.json` scripts that run the package;
+- the breaking changes listed in the package's GitHub releases and `CHANGELOG.md` between the two versions, with links, and whether any of them names an API your code uses;
+- changes to the published package that can break consumers (removed exports or type declarations, unmet peer dependencies, a Node.js requirement the pipeline doesn't meet, deprecation);
+- every changed transitive package and the chain that pulls it in.
+
+Only npm (lockfile version 2 or 3) and Yarn v1 projects are supported.
+
+| Status | Meaning |
+|--------|---------|
+| `CONFIRMED_IMPACT` | Like `LIKELY_IMPACT`, and the application validation (install, test, build) failed. Blocks the update. |
+| `LIKELY_IMPACT` | A breaking change in the release notes names an API your code uses. The report lists the note and every affected line. |
+| `POTENTIAL_IMPACT` | The package is used and the update can break it, but the effect couldn't be tied to specific APIs: a major (or 0.x minor) update without usable release notes, a breaking note that names no API, a removed export or entry point, an unmet peer dependency, a Node.js requirement the pipeline doesn't meet, or a deprecated version. |
+| `NOT_OBSERVED` | No breaking signal; the package isn't imported or called; or every breaking change in the notes names APIs and none of them is used. |
+| `UNKNOWN` | Package data couldn't be loaded from the registry. Review the release notes manually. |
+
+How release notes are read:
+
+- Only packages your code uses are looked up, and only when their repository is on github.com. For minor and patch updates, only entries marked as breaking count (a "Breaking"/"Major Changes" heading or the word BREAKING). For major updates, entries saying something was removed, renamed or replaced also count, but notes about documentation, tooling or opt-in `unstable` features are ignored.
+- Without a token, GitHub allows 60 requests per hour. Ruckus uses `RENOVATE_GITHUB_COM_TOKEN` or `GITHUB_TOKEN` if set (Jenkins provides the first from the `github-com-token-id` credential, see Step 2b). On your computer, it uses the token saved by `ruckus renovate init` when the project is on github.com. A rate limit never fails the run: the report says which notes weren't checked.
+- Text quoted from release notes is cleaned before it's shown: `@mentions` and `#123` references are put in code format, so posting the report never notifies upstream authors or links to your own issues.
+
+Package data comes from `npm view`, so the registry and credentials in your `.npmrc` apply. Options: `--no-registry` skips the registry, `--no-release-notes` skips GitHub, `--json` prints the JSON report (which also contains `impactFindings` in the format of the specification).
+
 ## Jenkins Automation for Renovate
 
-`ruckus renovate automate` opens a pull request that adds `Jenkinsfile.renovate` to your development branch. The file contains everything Jenkins needs: the cron trigger you chose in `init`, the Node.js 24 tool, and the Renovate settings. Nothing is committed to `main`, and no `renovate.json` is needed.
+`ruckus renovate automate` opens a pull request that adds `Jenkinsfile.renovate` to your development branch. The file contains everything Jenkins needs: the cron trigger you chose in `init`, the Node.js 24 tool, the Renovate settings and the Ruckus checks. Nothing is committed to `main`, and no `renovate.json` is needed.
+
+Renovate does not open a PR as soon as it finds an update. Ruckus first checks the update, and Renovate opens the PR only when every check passes. See "How the Jenkins job decides" below.
 
 ### Overview
 
@@ -271,7 +331,9 @@ Without an entry, `--type integration` refuses this kind of component with `INTE
 |---|-------|------|
 | 0 | Terminal | `ruckus renovate init`, then `ruckus renovate automate` (opens the PR) |
 | 1 | Jenkins | Install Node.js 24 as a tool named `nodejs24` |
+| 1b | Jenkins agent | Install Trivy (Jenkins administrator) |
 | 2 | Jenkins | Add the Renovate token as a credential with ID `renovate-token-id` |
+| 2b | Jenkins | Optional (not needed on github.com): add a github.com token with ID `github-com-token-id` |
 | 3 | Jenkins | Create a Pipeline job that reads `Jenkinsfile.renovate` |
 | 4 | Jenkins | Click Build Now and check the result |
 | 5 | Git provider | Merge the setup PR, then point the job at the development branch |
@@ -281,7 +343,7 @@ You can test the pipeline right away: steps 1 to 4 work before the setup PR is m
 ### Step 0: Generate the Jenkinsfile
 
 ```
-ruckus renovate init       # repository, token, PR/automerge settings and the schedule
+ruckus renovate init       # repository, token, schedule and branch/PR limits
 ruckus renovate automate   # opens a PR from chore/jenkins-renovate into your dev branch
 ```
 
@@ -290,22 +352,48 @@ ruckus renovate automate   # opens a PR from chore/jenkins-renovate into your de
 
 ### Step 1: Install Node.js 24 in Jenkins
 
-Renovate needs Node.js 24 or newer. The Jenkinsfile requests it with `tools { nodejs 'nodejs24' }`.
+Renovate needs Node.js 24.22.3 or newer. The Jenkinsfile requests it with `tools { nodejs 'nodejs24' }`.
 
 1. Manage Jenkins > Plugins: install the **NodeJS** plugin.
 2. Manage Jenkins > Tools > NodeJS installations > Add NodeJS.
-3. Set Name to exactly `nodejs24`, tick Install automatically, and choose a Node.js 24.x version.
+3. Set Name to exactly `nodejs24`, tick Install automatically, and choose the latest Node.js 24.x version (24.22.3 or newer).
 4. Save.
 
 To use another tool name, edit the `tools` line in `Jenkinsfile.renovate` (or change `JENKINS_NODEJS_TOOL` in `src/core/automate/index.ts` and run `automate` again).
+
+### Step 1b: Install Trivy on the Jenkins agent
+
+Ruckus uses [Trivy](https://trivy.dev) to find known vulnerabilities (CVEs) in your dependencies. It must be installed on the machine that runs the job; this is usually done by the Jenkins administrator, once per agent.
+
+- **Windows agent:** download `trivy_<version>_windows-64bit.zip` from https://github.com/aquasecurity/trivy/releases, unzip `trivy.exe` into a folder such as `C:\tools\trivy`, and add that folder to the system `PATH`. Restart the Jenkins agent service so it sees the new `PATH`.
+- **Linux agent:** follow https://trivy.dev/latest/getting-started/installation/ (apt, yum or the install script).
+
+Check it from the agent's command line with `trivy --version`. The job's **Prepare** stage checks it as well (with Node.js, npm and git 2.31 or newer) and stops with a clear message when something is missing.
+
+Trivy downloads its vulnerability database (about 80 MB) on the first scan of each run and keeps it in `.ruckus/trivy-cache` in the job's workspace. The agent needs outbound access to `mirror.gcr.io` (or `ghcr.io`) for this. Only `package.json` and the lockfile are scanned; your source code does not leave the agent.
 
 ### Step 2: Add the Renovate token to Jenkins
 
 1. Manage Jenkins > Credentials > System > Global credentials (unrestricted) > Add Credentials.
 2. Kind: **Secret text**.
-3. Secret: a personal access token for the repository. It must be able to read and write code, create branches and pull/merge requests, and manage issues (the Dependency Dashboard is an issue). Typical scopes: GitHub `repo`; GitLab `api`; Gitea read/write for repository and issue.
+3. Secret: a personal access token for the repository. It must be able to read and write code, create branches and pull/merge requests, set commit statuses, and manage issues and labels (the Dependency Dashboard is an issue; Ruckus labels PRs and comments on them). Typical scopes: GitHub `repo` (fine-grained: Contents, Pull requests, Issues and Commit statuses, all read and write); GitLab `api`; Gitea read/write for repository and issue.
 4. ID: exactly `renovate-token-id`.
 5. Create.
+
+The token `ruckus renovate init` saved on your computer cannot be used by Jenkins: it is stored on your machine and can only be decrypted there. Jenkins always needs its own credential.
+
+### Step 2b: Add a github.com token to Jenkins (optional, not needed on github.com)
+
+Renovate reads release notes and changelogs of your dependencies from github.com, where most npm packages are hosted, and so does the Ruckus dependency impact report. Without a token, GitHub allows only 60 requests per hour, so PRs and reports often miss their release notes. The job still runs; the build log shows a warning.
+
+Skip this step when your repository is on github.com: the token from Step 2 is used for this as well. GitHub Enterprise, GitLab and Gitea repositories benefit from it.
+
+1. On github.com: Settings > Developer settings > Personal access tokens > **Fine-grained tokens** > Generate new token.
+2. Repository access: **Public repositories (read-only)**. Do not add any other permission. Set an expiry date.
+3. Copy the token.
+4. In Jenkins: Manage Jenkins > Credentials > System > Global credentials (unrestricted) > Add Credentials.
+5. Kind: **Secret text**. Secret: the github.com token. ID: exactly `github-com-token-id`.
+6. Create.
 
 ### Step 3: Create the Pipeline job
 
@@ -328,14 +416,19 @@ This is a second credential, separate from `renovate-token-id`: the Secret text 
 
 ### Step 4: Run it and verify
 
-1. Click **Build Now**. The first build is required: Jenkins only registers the cron trigger after it has read the Jenkinsfile once.
+1. Click **Build Now**. The first build is required: Jenkins only registers the cron trigger after it has read the Jenkinsfile once. From the second build on, **Build with Parameters** shows a `DRY_RUN` checkbox: it runs every check but changes nothing (no branches, statuses, PRs or comments).
 2. Open the build and choose Console Output. A healthy run shows:
-   - `node --version` printing `v24.x`
-   - the Renovate version number (from `npx renovate --version`, for example `45.x.x`)
-   - Renovate cloning the repository and a final `renovate` run summary without `ERROR` lines
+   - `node --version` printing `v24.22.3` or newer
+   - the Renovate version number (from `npx renovate@45.25.3 --version`: `45.25.3`)
+   - `Agent is ready.` from `ruckus renovate prepare`
+   - unless you did Step 2b or the repository is on github.com: a `WARNING: Jenkins credential 'github-com-token-id' not found` line (harmless)
+   - in "Ruckus: check branches": one block per `renovate/*` branch ending with `decision: PASSED`, `MANUAL_REVIEW`, `UNKNOWN` or `BLOCKED`, then a summary
+   - no `ERROR` lines in the two Renovate stages
 3. Check your Git provider:
-   - Pull/merge requests from `renovate/*` branches, targeting the **development branch** (not `main`).
+   - The commits of `renovate/*` branches carry three statuses: `ruckus/dependency-impact`, `ruckus/cve-delta` and `ruckus/application`.
+   - Pull/merge requests only for branches whose statuses are all green, targeting the **development branch** (not `main`), each with a "Ruckus dependency check" comment.
    - A "Dependency Dashboard" issue.
+   - The build's **Artifacts** contain `ruckus-reports/`, one folder per branch with `report.md`, the impact and CVE reports, and `validation.log`.
 4. Check the trigger: the job page (or Configure > Triggers) should now show the schedule. The next build starts by itself at the scheduled time (default: every day at 23:59, Asia/Jakarta). The timezone is set inside the cron spec, so it does not depend on the Jenkins server's timezone.
 
 ### Step 5: Merge the setup PR and switch the job to the dev branch
@@ -345,18 +438,74 @@ This is a second credential, separate from `renovate-token-id`: the Secret text 
 
 The old branch is no longer needed after the merge.
 
+### How the Jenkins job decides
+
+Each run has five stages:
+
+| Stage | What happens |
+|-------|--------------|
+| Prepare | Installs its own copy of Ruckus (never the one in your `package.json`) and checks Node.js, npm, git and Trivy |
+| Renovate: update branches | Renovate creates and updates `renovate/*` branches. It opens no PR yet. |
+| Ruckus: check branches | `ruckus renovate validate` checks every `renovate/*` branch against the point where it left the development branch, and posts three commit statuses |
+| Renovate: open PRs | Renovate opens a PR for every branch whose statuses are all green (at most the "new PRs per run" from `init`) |
+| Ruckus: publish | `ruckus renovate publish` adds the report comment and labels to those PRs, and opens PRs for branches you fixed (below) |
+
+The three checks, each a commit status:
+
+| Status | Red when |
+|--------|----------|
+| `ruckus/dependency-impact` | The analysis could not run, or a changed API your code uses comes with a failing install/test/build (confirmed impact). A likely or potential impact, or a major update, adds the `needs-review` label but does not block. |
+| `ruckus/cve-delta` | The update adds a new HIGH or CRITICAL vulnerability (also one without a fix yet), or Trivy could not run. LOW and MEDIUM are listed for information. Vulnerabilities that already exist on the development branch never block. |
+| `ruckus/application` | `npm ci` / `yarn install --frozen-lockfile`, the `test` script or the `build` script fails. Scripts that do not exist in `package.json` are skipped; the report lists what ran. No secrets are passed to these scripts. |
+
+The result per branch:
+
+| Result | Statuses | PR |
+|--------|----------|----|
+| PASSED | all green | opened |
+| MANUAL_REVIEW (major update, or a likely impact on your code) | all green | opened with the `needs-review` label |
+| UNKNOWN, missing evidence (for example no release notes) | all green | opened with the `needs-review` label |
+| UNKNOWN, a check could not run | red | none; the next run tries again |
+| BLOCKED | red | none; the branch stays listed on the Dependency Dashboard |
+
+Every branch is checked again on every run, because new vulnerabilities are published daily. Only a passed install/test/build of the same commit is reused, so unchanged branches are fast.
+
+### Fixing a blocked update
+
+When an update is blocked, the fix goes directly on Renovate's branch:
+
+1. Open the build's `ruckus-reports/<branch>/report.md` (or the status link on the commit) to see why.
+2. Check out the branch, for example `git checkout renovate/axios-1.x`.
+3. Commit the fix with your own Git identity and push it.
+4. Wait for the next Jenkins run. Ruckus checks your commit like any other; when all three statuses are green, Ruckus opens the PR (Renovate does not open PRs for branches a person changed).
+
+Because Renovate commits under its own bot identity, it sees your commit and leaves the branch alone from then on. It no longer rebases or updates that branch. If you close such a PR without merging, Ruckus does not open it again.
+
+> **Upgrading from an earlier Ruckus:** branches that Renovate created before this version were committed under the token owner's name, so Renovate now treats them as edited by a person. Their PRs stay open and can be merged as usual, and Renovate posts a one-time "Edited/Blocked" comment on each. To let Renovate take a PR over again, tick its rebase/retry checkbox, or close the PR and delete its branch: Renovate recreates it on the next run. `ruckus renovate automate` prints this notice when it upgrades a repository that has open Renovate PRs.
+
 ### Troubleshooting
 
 | Symptom | Likely cause and fix |
 |---------|----------------------|
 | `Tool type "nodejs" does not have an install of "nodejs24" configured` | The NodeJS plugin or tool is missing, or the name differs. See Step 1. |
 | `Could not find credentials entry with ID 'renovate-token-id'` | See Step 2. The ID must match exactly and be a Secret text credential. |
-| `RegExp.escape is not a function` | Renovate is running on Node.js older than 24. Check that the log prints `node --version` as `v24.x`. |
+| `RegExp.escape is not a function` or an "unsupported engine" error | Renovate is running on Node.js older than 24.22.3. Check that the log prints `node --version` as `v24.22.3` or newer, and update the `nodejs24` tool (Step 1). |
+| `WARNING: Jenkins credential 'github-com-token-id' not found` | Optional token missing. Renovate still runs; PRs may miss release notes. See Step 2b. |
+| Renovate talks to gitlab.com instead of your company GitLab | The Jenkinsfile was generated by an older Ruckus. Run `ruckus renovate automate` again so it sets `RENOVATE_ENDPOINT` from the repository URL. |
 | `npx` or git cannot reach the network | The Jenkins agent needs outbound access to the npm registry and your Git host. |
 | `HTTP Basic: Access denied` on the Repository URL field | Private repository without a clone credential. See "Clone credential for private repositories". |
 | 401/403 from the provider | The token is expired or lacks scopes. Update the credential (Step 2). |
 | PRs target `main` | A `renovate.json` on `main` can override the target branch. Remove its `baseBranches` / `baseBranchPatterns` entry. |
 | No automatic builds | Run Build Now once. Also confirm the job reads the file that contains the `triggers` block. |
+| A fix you pushed to a `renovate/*` branch disappeared | The commit was made with the same email address Renovate commits as. Commit with your own identity (`git config user.email`). If you set `gitAuthor` in `ruckus.json`, it must be an address no developer uses. |
+| Renovate comments "Edited/Blocked" on an older PR | Expected once after upgrading. See "Fixing a blocked update". |
+| `[✗] Trivy not found` in Prepare | Trivy is not installed on the agent, or not on the `PATH` of the Jenkins service. See Step 1b. |
+| `[✗] Repo ... branch 'dev' does not exist` | The development branch was renamed or deleted. The job stops before Renovate runs, because Renovate would otherwise delete every `renovate/*` branch and close their PRs. Run `ruckus renovate automate` again. |
+| `[✗] git ... (needs 2.31 or newer)` | Update Git for Windows (or git) on the agent. |
+| `ruckus/cve-delta` red with "Trivy ... failed" or a database error | The agent cannot download the vulnerability database. Allow outbound access to `mirror.gcr.io` / `ghcr.io`, or ask the administrator about a mirror. |
+| `Statuses could not be posted` | The token from Step 2 cannot set commit statuses. Give it that permission. |
+| A branch is green but no PR opened | The "new PRs per run" limit from `init` was reached; the next run opens more. Also check that no other required status on that commit is pending. |
+| `ruckus/application` red only in Jenkins | The project needs something the agent lacks (a private registry login, a browser for tests, more memory). See `validation.log` in the build artifacts. |
 | Changed the schedule in `init` | Run `ruckus renovate automate` again, merge the PR, and run the job once so Jenkins picks up the new trigger. |
 
 The target branch is fixed in the Jenkinsfile when `automate` runs. If the development branch is renamed, run `ruckus renovate automate` again (the Jenkinsfile sets both `RENOVATE_BASE_BRANCH_PATTERNS` and `RENOVATE_BASE_BRANCHES`, so older and newer Renovate versions understand it).

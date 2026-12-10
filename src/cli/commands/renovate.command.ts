@@ -4,12 +4,15 @@ import prompts from 'prompts';
 import { execSync } from 'child_process';
 import { logger } from '../../core/logger';
 import { handleError } from '../../core/errors';
-import { updateConfig, loadConfig } from '../../core/config';
+import { DEFAULT_BRANCH_LIMIT, DEFAULT_PR_HOURLY_LIMIT, RenovateSettings, effectiveGitAuthor, isValidLimit, updateConfig, loadConfig } from '../../core/config';
+import { isGitHubDotCom, isSupportedProvider } from '../../core/providers/api-base';
 import { stripJsonComments } from '../../core/doctor'; 
 import { getSecureToken, saveSecureToken, validateToken } from '../../core/credentials';
-import { RENOVATE_PACKAGE, RENOVATE_TIMEZONE, buildRenovateEnv, loadRenovateSettings, nodeVersionError } from '../../core/renovate';
-import { DEFAULT_CRON, WEEKDAYS, cronError, dailyCron, describeCron, hourlyCron, parseTime, weeklyCron } from '../../core/renovate/cron';
-import { JENKINS_NODEJS_TOOL, WORKING_BRANCH, checkIdempotency, createBranch, createPullRequest, deleteBranch, generateJenkinsfile, listRenovatePullRequests, pushFileViaAPI, resolveDevBranch, resolveRepoContext } from '../../core/automate';
+import { RENOVATE_MIN_NODE, RENOVATE_PACKAGE, RENOVATE_TIMEZONE, RENOVATE_VERSION, buildRenovateEnv, loadRenovateSettings, nodeVersionError } from '../../core/renovate';
+import { runAnalyzeCommand } from './renovate-analyze';
+import { parsePipelineArgs, runPrepare, runPublish, runValidate } from './renovate-pipeline';
+import { DEFAULT_CRON, WEEKDAYS, cronError, cronFrequencyWarning, dailyCron, describeCron, hourlyCron, parseTime, weeklyCron } from '../../core/renovate/cron';
+import { GITHUB_COM_TOKEN_CREDENTIAL, JENKINS_NODEJS_TOOL, JENKINS_TOKEN_CREDENTIAL, WORKING_BRANCH,checkIdempotency, createBranch, createPullRequest, deleteBranch, generateJenkinsfile, listRenovatePullRequests, pushFileViaAPI, resolveDevBranch, resolveRepoContext } from '../../core/automate';
 
 export async function runRenovateCommand(args: string[]): Promise<void> {
     const subCommand = args[0];
@@ -22,8 +25,12 @@ export async function runRenovateCommand(args: string[]): Promise<void> {
         await handleJenkins();
     } else if (subCommand === 'info') {
         handleInfo();
+    } else if (subCommand === 'analyze') {
+        await handleAnalyze(args.slice(1));
+    } else if (subCommand === 'prepare' || subCommand === 'validate' || subCommand === 'publish') {
+        await handlePipeline(subCommand, args.slice(1));
     } else {
-        handleError("Unknown renovate command. Try 'ruckus renovate init', 'check', 'automate' or 'info'");
+        handleError("Unknown renovate command. Try 'ruckus renovate init', 'check', 'automate', 'analyze' or 'info' (Jenkins uses 'prepare', 'validate' and 'publish')");
     }
 }
 
@@ -42,7 +49,7 @@ async function handleInit(args: string[]) {
 
     // 2. Tanya Provider jika belum lewat flag
     let provider = providerArg;
-    if (provider !== 'github' && provider !== 'gitea') {
+    if (!isSupportedProvider(provider)) {
         const provResponse = await prompts({
             type: 'select',
             name: 'provider',
@@ -141,47 +148,79 @@ async function handleInit(args: string[]) {
         }
     }
 
-    const policies = await prompts([
-        {
-            type: 'confirm',
-            name: 'autoPr',
-            message: 'Enable automatic dependency update PRs?',
-            initial: true
-        },
-        {
-            type: 'confirm',
-            name: 'autoMerge',
-            message: 'Enable auto-merge?',
-            initial: false
-        }
-    ]);
-
-    if (policies.autoPr === undefined || policies.autoMerge === undefined) process.exit(1);
-
     // 6. Jenkins schedule (used by 'ruckus renovate automate')
     const cron = await promptJenkinsSchedule();
     if (!cron) process.exit(1);
 
-    // 7. Save everything locally. Nothing is written to the target repository.
+    const frequencyWarning = cronFrequencyWarning(cron);
+    if (frequencyWarning) {
+        // Advice only: the schedule the user picked is kept
+        logger.warning(frequencyWarning);
+        console.log("   Keeping your schedule. Run 'ruckus renovate init' again to change it.\n");
+    }
+
+    // 7. How many update branches and PRs Renovate may open
+    const limits = await promptBranchLimits();
+    if (!limits) process.exit(1);
+
+    // 8. Save everything locally. Nothing is written to the target repository.
+    //    Replacing the whole 'renovate' block also drops the removed autoPr/autoMerge keys of older files.
+    //    A hand-set gitAuthor override (not asked by init) is kept.
+    const gitAuthor = loadConfig().renovate?.gitAuthor;
     updateConfig({
         renovateProvider: provider,
         renovateRepoUrl: repoUrl,
-        renovate: { autoPr: policies.autoPr, autoMerge: policies.autoMerge, cron }
+        renovate: { cron, branchLimit: limits.branchLimit, prHourlyLimit: limits.prHourlyLimit, ...(gitAuthor ? { gitAuthor } : {}) }
     });
 
     logger.success('Renovate settings saved to ruckus.json\n');
     console.log(`   Provider          : ${provider}`);
     console.log(`   Repository        : ${repoUrl}`);
-    console.log(`   Dependency PRs    : ${policies.autoPr ? 'Created immediately' : 'Created once checks settle'}`);
-    console.log(`   Automerge         : ${policies.autoMerge ? 'Enabled' : 'Disabled'}`);
+    console.log('   Dependency PRs    : Opened automatically by Renovate');
+    console.log('   Automerge         : Off (every PR is merged by a person)');
+    console.log(`   Open branches     : at most ${limits.branchLimit}`);
+    console.log(`   New PRs per run   : at most ${limits.prHourlyLimit} (Renovate counts this per hour)`);
     console.log(`   Jenkins schedule  : ${describeCron(cron)} (${RENOVATE_TIMEZONE})\n`);
 
     console.log(`Next steps:
   1. Run 'ruckus renovate check' to run Renovate on demand against the
      repository's development branch.
   2. Run 'ruckus renovate automate' to add a Jenkinsfile that runs Renovate
-     on the schedule above.
-  Settings stay in ruckus.json; nothing is pushed to the repository by init.\n`);
+     on the schedule above. It prints the Jenkins setup steps.
+  Settings stay in ruckus.json; nothing is pushed to the repository by init.
+
+  Jenkins cannot use the token saved on this computer. It needs its own
+  credentials (details: README > Jenkins Automation for Renovate):
+   - '${JENKINS_TOKEN_CREDENTIAL}' : your ${provider} access token (required)${provider === 'github' ? '' : `
+   - '${GITHUB_COM_TOKEN_CREDENTIAL}' : a read-only github.com token (optional, recommended)
+     so Renovate can add release notes to PRs`}\n`);
+}
+
+/** Asks for Renovate's branch and PR limits. Returns undefined when the user cancels. */
+async function promptBranchLimits(): Promise<{ branchLimit: number; prHourlyLimit: number } | undefined> {
+    const validate = (value: number) => isValidLimit(value) ? true : 'Enter a whole number of at least 1';
+
+    const answers = await prompts([
+        {
+            type: 'number',
+            name: 'branchLimit',
+            message: 'Maximum number of open Renovate update branches:',
+            initial: DEFAULT_BRANCH_LIMIT,
+            min: 1,
+            validate
+        },
+        {
+            type: 'number',
+            name: 'prHourlyLimit',
+            message: 'Maximum number of new PRs per run (Renovate counts this per hour):',
+            initial: DEFAULT_PR_HOURLY_LIMIT,
+            min: 1,
+            validate
+        }
+    ]);
+
+    if (!isValidLimit(answers.branchLimit) || !isValidLimit(answers.prHourlyLimit)) return undefined;
+    return { branchLimit: answers.branchLimit, prHourlyLimit: answers.prHourlyLimit };
 }
 
 /**
@@ -364,6 +403,11 @@ export async function handleJenkins(): Promise<void> {
 
         const identical = state.fileExists && state.fileContent !== undefined && state.fileContent === jenkinsfileContent;
 
+        // Upgrading an existing setup: tell the user once what the new Renovate identity does to open PRs
+        if (state.fileExists && !identical) {
+            await printIdentityMigrationNotice(provider, host, repoTarget, headers, settings);
+        }
+
         if (state.fileExists || state.branchExists) {
             if (state.fileExists) {
                 logger.warning(`'Jenkinsfile.renovate' already exists on the '${targetDev.name}' branch.`);
@@ -411,23 +455,83 @@ export async function handleJenkins(): Promise<void> {
         console.log('');
         console.log('AUTOMATION SETUP COMPLETE');
         console.log(`Jenkins will run Renovate ${describeCron(settings.cron)} (${RENOVATE_TIMEZONE}) against '${targetDev.name}'.`);
+        console.log('Each run, Ruckus checks every renovate/* branch (dependency impact, new HIGH/CRITICAL CVEs, install + test + build)');
+        console.log("and posts 3 commit statuses. Renovate opens a PR only when all 3 are green; blocked updates are listed on the Dependency Dashboard.");
         console.log('Renovate settings are embedded in the Jenkinsfile; no renovate.json is needed in the repository.\n');
         console.log('NEXT STEPS (details: README > Jenkins Automation for Renovate)\n');
         console.log('In Jenkins:');
         console.log(`  1. Manage Jenkins -> Tools -> NodeJS installations: add a tool named exactly '${JENKINS_NODEJS_TOOL}' (Node.js 24; needs the NodeJS plugin)`);
-        console.log("  2. Manage Jenkins -> Credentials: add a 'Secret text' credential with the ID 'renovate-token-id' (your access token)");
+        console.log('     The agent also needs Trivy (ask the Jenkins administrator; README > Step 1b) and git 2.31 or newer.');
+        console.log("     The first build's 'Prepare' stage checks all of them and names anything missing.");
+        console.log(`  2. Manage Jenkins -> Credentials: add a 'Secret text' credential with the ID '${JENKINS_TOKEN_CREDENTIAL}' (your ${provider} access token)`);
+        console.log('     The token must be able to push branches, set commit statuses, and open/label/comment on PRs (README > Step 2).');
+        if (provider === 'github' && isGitHubDotCom(host)) {
+            console.log(`     (No '${GITHUB_COM_TOKEN_CREDENTIAL}' is needed: on GitHub this token is also used for release notes.)`);
+        } else {
+            console.log(`     Optional, recommended: add a second 'Secret text' credential with the ID '${GITHUB_COM_TOKEN_CREDENTIAL}'`);
+            console.log('     holding a read-only github.com token (github.com -> Settings -> Developer settings -> Fine-grained tokens,');
+            console.log('     "Public repositories (read-only)", no other permissions). Renovate uses it to add release notes to PRs.');
+            console.log('     Without it the job still runs; the build log shows a warning.');
+        }
         console.log(`  3. New Item -> Pipeline -> 'Pipeline script from SCM' (Git). Branch: */${WORKING_BRANCH}, Script Path: Jenkinsfile.renovate`);
         console.log("     Private repository? Add a separate 'Username with password' credential (your username + a token that can read the repository) and select it in the job's Credentials dropdown.");
         console.log('  4. Click Build Now once. The cron trigger is only registered after the first build.');
         console.log('\nTo verify the run:');
-        console.log("  - Console output shows 'node --version' as v24.x and no ERROR lines");
-        console.log(`  - '${targetDev.name}' receives Renovate PRs from 'renovate/*' branches (not main) and a Dependency Dashboard issue\n`);
+        console.log("  - Optional first: Build with Parameters -> DRY_RUN to check everything without changing the repository");
+        console.log(`  - Console output shows 'node --version' as v${RENOVATE_MIN_NODE} or newer, 'Agent is ready.', and no ERROR lines`);
+        console.log("  - renovate/* commits show the statuses ruckus/dependency-impact, ruckus/cve-delta and ruckus/application");
+        console.log(`  - '${targetDev.name}' receives PRs only for green branches, each with a Ruckus report comment; a Dependency Dashboard issue exists`);
+        console.log("  - The build's artifacts contain ruckus-reports/ (one folder per branch)\n");
         console.log('When the test works:');
         console.log(`  5. Merge the setup PR:\n     ${prUrl}`);
         console.log(`  6. In the Jenkins job, change the branch from */${WORKING_BRANCH} to */${targetDev.name}\n`);
         
     } catch (error) {
         // If an explicit throw wasn't caught by handleError
+        handleError((error as Error).message);
+    }
+}
+
+/**
+ * Renovate now commits as a bot identity. Branches it created earlier were committed as the token owner,
+ * so Renovate treats them as edited by a person: it stops updating them and posts a one-time
+ * "Edited/Blocked" comment on their PRs. Nothing breaks, but users should know why.
+ */
+async function printIdentityMigrationNotice(provider: string, host: string, repoTarget: string, headers: Record<string, string>, settings: RenovateSettings): Promise<void> {
+    let openPrs: Awaited<ReturnType<typeof listRenovatePullRequests>> = [];
+    try {
+        openPrs = await listRenovatePullRequests(provider, host, repoTarget, headers);
+    } catch {
+        return; // Informational only
+    }
+    if (openPrs.length === 0) return;
+
+    console.log('');
+    logger.warning(`Upgrading an existing Renovate setup: ${openPrs.length} Renovate PR(s) are open in ${repoTarget}.`);
+    console.log(`   From the next Jenkins run, Renovate commits as '${effectiveGitAuthor(settings)}' so that developers'`);
+    console.log('   fix commits on renovate/* branches are kept. Branches created before this change were committed');
+    console.log('   under your token, so Renovate treats them as edited by a person:');
+    console.log('     - it stops updating them and posts a one-time "Edited/Blocked" comment on each PR;');
+    console.log('     - the PRs stay open and can still be reviewed and merged.');
+    console.log("   To hand a PR back to Renovate, tick its 'rebase/retry' checkbox, or close it and delete its branch");
+    console.log('   (Renovate recreates it on the next run).\n');
+}
+
+async function handlePipeline(command: 'prepare' | 'validate' | 'publish', args: string[]): Promise<void> {
+    try {
+        const parsed = parsePipelineArgs(args);
+        process.exitCode = command === 'prepare' ? runPrepare(parsed)
+            : command === 'validate' ? await runValidate(parsed)
+                : await runPublish(parsed);
+    } catch (error) {
+        handleError((error as Error).message);
+    }
+}
+
+async function handleAnalyze(args: string[]): Promise<void> {
+    try {
+        process.exitCode = await runAnalyzeCommand(args);
+    } catch (error) {
         handleError((error as Error).message);
     }
 }
@@ -450,9 +554,17 @@ export function handleInfo(): void {
         console.log('   --- Ruckus Renovate Settings (ruckus.json) ---');
         console.log(`   Provider          : ${managedSettings.renovateProvider ?? 'Not set'}`);
         console.log(`   Repository        : ${managedSettings.renovateRepoUrl ?? 'Not set'}`);
-        console.log(`   Dependency PRs    : ${ruckusRenovate.autoPr ? 'Created immediately' : 'Created once checks settle'}`);
-        console.log(`   Automerge         : ${ruckusRenovate.autoMerge ? 'Enabled' : 'Disabled'}`);
+        console.log('   Dependency PRs    : Opened by Renovate once the 3 Ruckus checks are green (Jenkins)');
+        console.log('   Automerge         : Off (every PR is merged by a person)');
+        console.log(`   Open branches     : at most ${ruckusRenovate.branchLimit}`);
+        console.log(`   New PRs per run   : at most ${ruckusRenovate.prHourlyLimit} (per hour)`);
         console.log(`   Jenkins Schedule  : ${describeCron(ruckusRenovate.cron)} (${RENOVATE_TIMEZONE})`);
+        console.log(`   Renovate version  : ${RENOVATE_VERSION} (needs Node.js ${RENOVATE_MIN_NODE}+)`);
+        console.log(`   Commits as        : ${effectiveGitAuthor(ruckusRenovate)}`);
+        const credentials = managedSettings.renovateProvider === 'github' && /^https?:\/\/(www\.)?github\.com\//i.test(managedSettings.renovateRepoUrl ?? '')
+            ? `'${JENKINS_TOKEN_CREDENTIAL}'`
+            : `'${JENKINS_TOKEN_CREDENTIAL}' (required), '${GITHUB_COM_TOKEN_CREDENTIAL}' (optional)`;
+        console.log(`   Jenkins creds     : ${credentials}`);
         console.log("   Run Modes         : 'check' runs on demand, 'automate' installs the Jenkins job; no renovate.json is pushed\n");
     }
     

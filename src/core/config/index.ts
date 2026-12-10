@@ -2,11 +2,97 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { logger } from '../logger';
 
+/**
+ * Settings saved by 'ruckus renovate init'.
+ *
+ * There is no autoPr or autoMerge: Renovate always opens PRs by itself and never automerges.
+ * Older ruckus.json files that still contain those keys keep loading; the keys are ignored
+ * and dropped the next time 'init' saves.
+ */
 export interface RenovateSettings {
-    autoPr: boolean;
-    autoMerge: boolean;
     /** Jenkins cron spec used by 'ruckus renovate automate' (e.g. '59 23 * * *') */
     cron: string;
+    /** Maximum number of open Renovate update branches (Renovate's branchConcurrentLimit and prConcurrentLimit) */
+    branchLimit: number;
+    /** Maximum number of new PRs Renovate opens per hour, which is per run for daily schedules (prHourlyLimit) */
+    prHourlyLimit: number;
+    /**
+     * Optional override of the identity Renovate commits as ('Name <email>'). Not asked by 'init':
+     * the default works everywhere unless a server rejects unknown commit emails (e.g. GitLab push rules).
+     */
+    gitAuthor?: string;
+}
+
+export const DEFAULT_BRANCH_LIMIT = 10;
+export const DEFAULT_PR_HOURLY_LIMIT = 2;
+
+/**
+ * The identity Renovate commits as. It must differ from every developer: Renovate treats a branch as
+ * "edited by a person" only when a commit's author differs from this, and otherwise force-pushes over
+ * the developer's fix. With Renovate's default, commits are made as the token owner, who is usually
+ * also a developer, so their fixes were silently deleted (verified on GitLab, 2026-12-10).
+ */
+export const DEFAULT_RENOVATE_GIT_AUTHOR = 'Ruckus Renovate Bot <renovate-bot@ruckus.local>';
+
+const GIT_AUTHOR_PATTERN = /^[^<>]+ <[^<>\s@]+@[^<>\s]+>$/;
+
+export function isValidGitAuthor(value: unknown): value is string {
+    return typeof value === 'string' && GIT_AUTHOR_PATTERN.test(value.trim());
+}
+
+/** Email part of a 'Name <email>' identity, lower-cased. */
+export function gitAuthorEmail(identity: string): string {
+    const match = identity.match(/<([^>]+)>/);
+    return (match?.[1] ?? identity).trim().toLowerCase();
+}
+
+export function effectiveGitAuthor(settings: Pick<RenovateSettings, 'gitAuthor'>): string {
+    return settings.gitAuthor ?? DEFAULT_RENOVATE_GIT_AUTHOR;
+}
+
+/** A whole number of at least 1, used for the Renovate branch and PR limits. */
+export function isValidLimit(value: unknown): value is number {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 1;
+}
+
+/**
+ * Validates the 'renovate' block of ruckus.json. Returns null when it cannot be used.
+ * Only 'cron' is required: missing limits fall back to the defaults, and the removed
+ * 'autoPr' / 'autoMerge' keys of older files are ignored.
+ */
+export function parseRenovateSettings(raw: unknown): { settings: RenovateSettings | null; problems: string[] } {
+    const problems: string[] = [];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { settings: null, problems: ["Expected an object with at least a 'cron' string."] };
+    }
+
+    const r = raw as Record<string, unknown>;
+    if (typeof r.cron !== 'string' || !r.cron.trim()) {
+        return { settings: null, problems: ["Missing 'cron' string."] };
+    }
+
+    const limit = (key: 'branchLimit' | 'prHourlyLimit', fallback: number): number => {
+        if (!(key in r)) return fallback;
+        if (isValidLimit(r[key])) return r[key];
+        problems.push(`'${key}' must be a whole number of at least 1. Using the default: ${fallback}.`);
+        return fallback;
+    };
+
+    const settings: RenovateSettings = {
+        cron: r.cron.trim(),
+        branchLimit: limit('branchLimit', DEFAULT_BRANCH_LIMIT),
+        prHourlyLimit: limit('prHourlyLimit', DEFAULT_PR_HOURLY_LIMIT)
+    };
+
+    if ('gitAuthor' in r) {
+        if (isValidGitAuthor(r.gitAuthor)) {
+            settings.gitAuthor = r.gitAuthor.trim();
+        } else {
+            problems.push(`'gitAuthor' must look like 'Name <email@example.com>'. Using the default: ${DEFAULT_RENOVATE_GIT_AUTHOR}.`);
+        }
+    }
+
+    return { settings, problems };
 }
 
 export interface RuckusConfig {
@@ -76,11 +162,12 @@ export function loadConfig(): RuckusConfig {
                 validatedConfig.renovateRepoUrl = userConfig.renovateRepoUrl;
             }
             if ('renovate' in userConfig) {
-                const r = userConfig.renovate;
-                if (r && typeof r === 'object' && typeof r.autoPr === 'boolean' && typeof r.autoMerge === 'boolean' && typeof r.cron === 'string') {
-                    validatedConfig.renovate = { autoPr: r.autoPr, autoMerge: r.autoMerge, cron: r.cron };
+                const { settings, problems } = parseRenovateSettings(userConfig.renovate);
+                if (settings) {
+                    validatedConfig.renovate = settings;
+                    for (const problem of problems) logger.warning(`ruckus.json 'renovate': ${problem}`);
                 } else {
-                    logger.warning("Invalid 'renovate' block in ruckus.json. Expected { autoPr: boolean, autoMerge: boolean, cron: string }. Run 'ruckus renovate init' to regenerate it.");
+                    logger.warning(`Invalid 'renovate' block in ruckus.json. ${problems.join(' ')} Run 'ruckus renovate init' to regenerate it.`);
                 }
             }
             if ('rules' in userConfig) {

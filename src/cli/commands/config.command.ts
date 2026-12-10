@@ -26,8 +26,8 @@ export function runConfigCommand(): void {
             console.log('Renovate URL'.padEnd(LABEL_WIDTH) + config.renovateRepoUrl);
         }
         if (config.renovate) {
-            console.log('Renovate Auto PR'.padEnd(LABEL_WIDTH) + config.renovate.autoPr);
-            console.log('Renovate Automerge'.padEnd(LABEL_WIDTH) + config.renovate.autoMerge);
+            console.log('Branch Limit'.padEnd(LABEL_WIDTH) + config.renovate.branchLimit);
+            console.log('PRs Per Hour'.padEnd(LABEL_WIDTH) + config.renovate.prHourlyLimit);
             console.log('Jenkins Cron'.padEnd(LABEL_WIDTH) + config.renovate.cron);
         }
 
