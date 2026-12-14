@@ -350,7 +350,7 @@ function groovyEscape(value: string): string {
  * same agents. Order per run:
  *   Prepare         install Ruckus, check Node.js / git / npm, download Trivy if missing, probe the optional github.com token
  *   Renovate (1)    create and update renovate/* branches; no PRs yet (prCreation 'status-success')
- *   Check           ruckus renovate validate: impact, CVE delta, app validation -> 3 commit statuses
+ *   Check (4 stages) ruckus renovate validate --step impact | cve | application | decide -> 3 commit statuses
  *   Renovate (2)    Renovate opens PRs for branches whose statuses are all green (up to prHourlyLimit)
  *   Publish         ruckus renovate publish: PRs for developer-fixed branches, labels, report comments
  */
@@ -433,9 +433,24 @@ ${envLines}
                 ${wrap(renovate)}
             }
         }
-        stage('Ruckus: check branches') {
+        stage('Ruckus: dependency impact') {
             steps {
-                ${wrap(`sh '"$RUCKUS" renovate validate ${dryRunFlag} \${RECHECK_BRANCH:+--branch "$RECHECK_BRANCH"}'`)}
+                ${wrap(`sh '"$RUCKUS" renovate validate --step impact ${dryRunFlag} \${RECHECK_BRANCH:+--branch "$RECHECK_BRANCH"}'`)}
+            }
+        }
+        stage('Ruckus: vulnerabilities') {
+            steps {
+                sh '"$RUCKUS" renovate validate --step cve ${dryRunFlag}'
+            }
+        }
+        stage('Ruckus: install, test, build') {
+            steps {
+                sh '"$RUCKUS" renovate validate --step application ${dryRunFlag}'
+            }
+        }
+        stage('Ruckus: decide and post statuses') {
+            steps {
+                sh '"$RUCKUS" renovate validate --step decide ${dryRunFlag}'
             }
         }
         stage('Renovate: open PRs') {

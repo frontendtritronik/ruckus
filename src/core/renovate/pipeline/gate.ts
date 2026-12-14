@@ -1,6 +1,7 @@
 /**
  * 'ruckus renovate validate': runs the three gates on every renovate/* branch and posts the three
- * 'ruckus/*' commit statuses on the commit it checked. Renovate (prCreation 'status-success') opens the
+ * 'ruckus/*' commit statuses on the commit it checked. Each gate is a step over all branches (impact, cve,
+ * application, then decide); Jenkins runs every step as its own stage, handing results on in gate-run.json. Renovate (prCreation 'status-success') opens the
  * PR in its next pass once all three are green.
  *
  * Every candidate is checked on every run: the vulnerability database changes daily. Only a passed
@@ -75,9 +76,80 @@ function writeLockfiles(cwd: string, sha: string, dir: string): void {
     fs.writeFileSync(path.join(dir, project.manager === 'npm' ? 'package-lock.json' : 'yarn.lock'), project.lockText);
 }
 
+/** The four steps of 'validate'; Jenkins runs each as its own stage, a local run does all of them */
+export const GATE_STEPS = ['impact', 'cve', 'application', 'decide'] as const;
+export type GateStep = typeof GATE_STEPS[number];
+
+/** What one step hands to the next, per branch */
+interface CandidateState {
+    branch: string;
+    sha: string;
+    folder: string;
+    baselineSha: string | null;
+    setupError?: string;
+    /** Read before 'pending' replaced them: a passed validation of this commit is reused */
+    previousStatuses: CommitStatus[] | null;
+    impact?: ImpactReport | null;
+    impactError?: string;
+    cve?: CveComparison;
+    validation?: ValidationGateResult;
+    validationReused?: boolean;
+}
+
+interface RunState {
+    version: 1;
+    /** Jenkins build that started the run: later steps refuse state from another build */
+    buildUrl: string | null;
+    baseHead: string | null;
+    candidates: CandidateState[];
+}
+
+const stateFile = (context: PipelineContext) => path.join(context.workRoot, 'gate-run.json');
+
+function saveState(context: PipelineContext, state: RunState): void {
+    fs.writeFileSync(stateFile(context), `${JSON.stringify(state, null, 2)}\n`);
+}
+
+function loadState(context: PipelineContext, step: GateStep): RunState {
+    const file = stateFile(context);
+    if (!fs.existsSync(file)) throw new Error(`No checks in progress: run 'ruckus renovate validate --step impact' before '--step ${step}'.`);
+    const state = JSON.parse(fs.readFileSync(file, 'utf-8')) as RunState;
+    if ((state.buildUrl ?? null) !== (context.buildUrl ?? null)) {
+        throw new Error(`The checks in progress belong to another build (${state.buildUrl ?? 'a local run'}). Run 'ruckus renovate validate --step impact' first.`);
+    }
+    return state;
+}
+
+/** All four steps in one go: 'ruckus renovate validate' without --step, and the tests */
 export async function validateCandidates(options: ValidateOptions): Promise<CandidateResult[]> {
+    let results: CandidateResult[] = [];
+    for (const step of GATE_STEPS) results = await runGateStep(step, options);
+    return results;
+}
+
+/** One step for every branch of the run. Returns the results after 'decide', else an empty list. */
+export async function runGateStep(step: GateStep, options: ValidateOptions): Promise<CandidateResult[]> {
+    if (step === 'impact') {
+        await impactStep(options);
+        return [];
+    }
+    const state = loadState(options.context, step);
+    if (step === 'cve') await cveStep(state, options);
+    if (step === 'application') await applicationStep(state, options);
+    if (step === 'decide') {
+        const results = await decideStep(state, options);
+        fs.rmSync(stateFile(options.context), { force: true });
+        return results;
+    }
+    saveState(options.context, state);
+    return [];
+}
+
+/** Picks the branches, marks them 'pending', and analyzes the dependency impact (gate 1) */
+async function impactStep(options: ValidateOptions): Promise<void> {
     const { context, client, workspace } = options;
     const log = options.log ?? (() => {});
+    fs.rmSync(stateFile(context), { force: true });
     workspace.sync();
     let candidates: Candidate[] = workspace.candidates();
     if (options.only?.length) {
@@ -90,32 +162,19 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
     // The reports folder belongs to this command: start clean so deleted branches leave no stale reports
     fs.rmSync(context.reportsDir, { recursive: true, force: true });
     fs.mkdirSync(context.reportsDir, { recursive: true });
-    const trivyCache = path.join(context.workRoot, 'trivy-cache');
-    let databaseReady = false;
-    const baselines = new BaselineValidator({
-        workspace,
-        cacheFile: path.join(context.workRoot, 'baseline-cache.json'),
-        logDir: path.join(context.reportsDir, '_baseline'),
-        timeoutMs: options.timeoutMs,
-        log,
-        run: options.baselineRunner
-    });
     let baseHead: string | null = null;
     try {
         baseHead = workspace.git(['rev-parse', workspace.baseRef()]).trim();
     } catch {
         // Only used to tell a stale branch from a broken development branch
     }
-    const results: CandidateResult[] = [];
 
+    const state: RunState = { version: 1, buildUrl: context.buildUrl ?? null, baseHead, candidates: [] };
+    log('\nDependency impact:');
     for (const candidate of candidates) {
         const folder = safeName(candidate.branch);
-        const outDir = path.join(context.reportsDir, folder);
-        fs.rmSync(outDir, { recursive: true, force: true });
-        fs.mkdirSync(outDir, { recursive: true });
-        log(`\n${candidate.branch} @ ${candidate.sha.slice(0, 7)}`);
+        fs.mkdirSync(path.join(context.reportsDir, folder), { recursive: true });
 
-        // Read the earlier result before 'pending' replaces it: a passed validation of this commit is reused
         let previousStatuses: CommitStatus[] | null = null;
         try {
             previousStatuses = await client.getCommitStatuses(candidate.sha);
@@ -124,41 +183,51 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
         }
         if (!context.dryRun) await postPendingStatuses(client, candidate.sha, context.buildUrl, log, previousStatuses ?? []);
 
-        let baselineSha: string | null = null;
-        let setupError: string | undefined;
+        const entry: CandidateState = { branch: candidate.branch, sha: candidate.sha, folder, baselineSha: null, previousStatuses };
         try {
-            baselineSha = mergeBase(workspace.dir, workspace.baseRef(), candidate.sha);
+            entry.baselineSha = mergeBase(workspace.dir, workspace.baseRef(), candidate.sha);
         } catch (error) {
-            setupError = (error as Error).message;
+            entry.setupError = (error as Error).message;
         }
 
-        // Gate 1: dependency impact
-        let impact: ImpactReport | null = null;
-        let impactError = setupError;
-        if (baselineSha) {
+        entry.impact = null;
+        entry.impactError = entry.setupError;
+        if (entry.baselineSha) {
             try {
-                impact = await analyzeImpact({
+                entry.impact = await analyzeImpact({
                     cwd: workspace.dir,
-                    baseline: { ref: `merge-base with ${context.baseBranch}`, sha: baselineSha },
+                    baseline: { ref: `merge-base with ${context.baseBranch}`, sha: entry.baselineSha },
                     candidate: { ref: candidate.branch, sha: candidate.sha },
                     fetchManifest: options.fetchManifest,
                     releaseSource: options.releaseSource
                 });
+                entry.impactError = undefined;
             } catch (error) {
-                impactError = (error as Error).message;
+                entry.impactError = (error as Error).message;
             }
         }
-        log(`   impact: ${impact?.overall ?? `failed (${impactError})`}`);
+        log(`   ${candidate.branch} @ ${candidate.sha.slice(0, 7)}: ${entry.impact?.overall ?? `failed (${entry.impactError})`}`);
+        state.candidates.push(entry);
+    }
+    saveState(context, state);
+}
 
-        // Gate 2: CVE delta, both sides scanned with identical settings and the same database
+/** Gate 2: CVE delta, both sides scanned with identical settings and the same database */
+async function cveStep(state: RunState, options: ValidateOptions): Promise<void> {
+    const { context, workspace } = options;
+    const log = options.log ?? (() => {});
+    const trivyCache = path.join(context.workRoot, 'trivy-cache');
+    let databaseReady = false;
+    log('New vulnerabilities (HIGH/CRITICAL block):');
+    for (const entry of state.candidates) {
         let cve: CveComparison;
-        if (!baselineSha) {
-            cve = cveError(setupError ?? 'no baseline');
+        if (!entry.baselineSha) {
+            cve = cveError(entry.setupError ?? 'no baseline');
         } else {
             try {
-                const scanRoot = path.join(context.workRoot, 'scan', folder);
+                const scanRoot = path.join(context.workRoot, 'scan', entry.folder);
                 const reports: unknown[] = [];
-                for (const [side, sha] of [['baseline', baselineSha], ['candidate', candidate.sha]] as const) {
+                for (const [side, sha] of [['baseline', entry.baselineSha], ['candidate', entry.sha]] as const) {
                     const dir = path.join(scanRoot, side);
                     writeLockfiles(workspace.dir, sha, dir);
                     const output = path.join(scanRoot, `${side}.json`);
@@ -172,24 +241,40 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
                 cve = cveError((error as Error).message);
             }
         }
-        log(`   cve: ${cve.status}${cve.error ? ` (${cve.error})` : ''}`);
+        entry.cve = cve;
+        log(`   ${entry.branch}: ${cve.status}${cve.error ? ` (${cve.error})` : ''}`);
+    }
+}
 
-        // Gate 3: application validation (a pass of the same commit is reused)
+/** Gate 3: install, test and build (a pass of the same commit is reused), then the baseline when it fails */
+async function applicationStep(state: RunState, options: ValidateOptions): Promise<void> {
+    const { context, workspace } = options;
+    const log = options.log ?? (() => {});
+    const baselines = new BaselineValidator({
+        workspace,
+        cacheFile: path.join(context.workRoot, 'baseline-cache.json'),
+        logDir: path.join(context.reportsDir, '_baseline'),
+        timeoutMs: options.timeoutMs,
+        log,
+        run: options.baselineRunner
+    });
+    log('Install, test and build:');
+    for (const entry of state.candidates) {
         let validation: ValidationGateResult | null = null;
         let validationReused = false;
-        if (!options.revalidate && previousStatuses) {
-            const previous = previousStatuses.find(s => s.context === STATUS_CONTEXT.application && s.state === 'success');
+        if (!options.revalidate && entry.previousStatuses) {
+            const previous = entry.previousStatuses.find(s => s.context === STATUS_CONTEXT.application && s.state === 'success');
             const ran = previous ? reusableValidation(previous.description) : null;
             if (ran) {
                 validation = { status: 'passed', ran };
                 validationReused = true;
             }
         }
-        const logFile = path.join(outDir, 'validation.log');
+        const logFile = path.join(context.reportsDir, entry.folder, 'validation.log');
         if (!validation) {
             let worktree: string | null = null;
             try {
-                worktree = workspace.addWorktree(candidate.sha, folder);
+                worktree = workspace.addWorktree(entry.sha, entry.folder);
                 validation = await validateApplication({ dir: worktree, logFile, timeoutMs: options.timeoutMs });
             } catch (error) {
                 validation = { status: 'error', error: (error as Error).message };
@@ -197,14 +282,39 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
                 if (worktree) workspace.removeWorktree(worktree);
             }
         }
-        log(`   application: ${validation.status}${validation.status === 'failed' ? ` at ${validation.failedStep}` : ''}${validationReused ? ' (reused)' : ''}`);
+        log(`   ${entry.branch}: ${validation.status}${validation.status === 'failed' ? ` at ${validation.failedStep}` : ''}${validation.status === 'error' ? ` (${validation.error})` : ''}${validationReused ? ' (reused)' : ''}`);
 
         // Baseline validation: did the development branch already fail the same way?
-        if (validation.status === 'failed' && baselineSha) {
-            validation = { ...validation, baseline: await checkBaseline(baselines, baselineSha, baseHead) };
+        if (validation.status === 'failed' && entry.baselineSha) {
+            validation = { ...validation, baseline: await checkBaseline(baselines, entry.baselineSha, state.baseHead) };
             const b = validation.baseline!;
-            log(`   development branch at ${b.sha.slice(0, 7)}: ${b.result}${b.failedStep ? ` at ${b.failedStep}` : ''}${b.head ? `; current ${b.head.sha.slice(0, 7)}: ${b.head.result}` : ''}`);
+            log(`      development branch at ${b.sha.slice(0, 7)}: ${b.result}${b.failedStep ? ` at ${b.failedStep}` : ''}${b.head ? `; current ${b.head.sha.slice(0, 7)}: ${b.head.result}` : ''}`);
         }
+        entry.validation = validation;
+        entry.validationReused = validationReused;
+    }
+}
+
+/** Combines the three gates per branch, writes the reports and guides, and posts the final statuses */
+async function decideStep(state: RunState, options: ValidateOptions): Promise<CandidateResult[]> {
+    const { context, client, workspace } = options;
+    const log = options.log ?? (() => {});
+    const results: CandidateResult[] = [];
+
+    for (const entry of state.candidates) {
+        const { folder, baselineSha } = entry;
+        const outDir = path.join(context.reportsDir, folder);
+        fs.mkdirSync(outDir, { recursive: true });
+        const logFile = path.join(outDir, 'validation.log');
+        const cve = entry.cve ?? cveError('the vulnerability check did not run');
+        const validation: ValidationGateResult = entry.validation ?? { status: 'error', error: 'install, test and build did not run' };
+        const validationReused = entry.validationReused ?? false;
+        let impact = entry.impact ?? null;
+        const impactError = entry.impactError;
+        log(`\n${entry.branch} @ ${entry.sha.slice(0, 7)}`);
+        log(`   impact: ${impact?.overall ?? `failed (${impactError})`}`);
+        log(`   cve: ${cve.status}${cve.error ? ` (${cve.error})` : ''}`);
+        log(`   application: ${validation.status}${validation.status === 'failed' ? ` at ${validation.failedStep}` : ''}${validationReused ? ' (reused)' : ''}`);
 
         // A failure the development branch shares says nothing about the update's APIs
         if (impact && validation.status !== 'error' && !baselineExplainsFailure(validation)) impact = applyValidationOutcome(impact, validation.status);
@@ -219,7 +329,7 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
         if (needsRemediation(decision)) {
             let candidateGraph: LockGraph | null = null;
             try {
-                const project = readProjectAt(workspace.dir, candidate.sha);
+                const project = readProjectAt(workspace.dir, entry.sha);
                 candidateGraph = parseLockGraph(project.manager, project.manifest, project.lockText);
             } catch {
                 // Paths to vulnerable packages are then left out
@@ -228,10 +338,10 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
             let branchState: BranchState | undefined;
             if (decision.baselineProblem) {
                 try {
-                    const pr = await client.findPullRequest(candidate.branch);
+                    const pr = await client.findPullRequest(entry.branch);
                     branchState = {
                         openPr: pr?.state === 'open' ? pr.number : null,
-                        edited: (await client.getCommitAuthorEmail(candidate.sha)) !== context.botEmail
+                        edited: (await client.getCommitAuthorEmail(entry.sha)) !== context.botEmail
                     };
                 } catch {
                     // The guide then lists every option
@@ -239,8 +349,8 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
             }
             const pack = buildEvidencePack({
                 branchState,
-                branch: candidate.branch,
-                sha: candidate.sha,
+                branch: entry.branch,
+                sha: entry.sha,
                 baselineSha,
                 baseBranch: context.baseBranch,
                 decision,
@@ -254,12 +364,12 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
             const remediationDir = path.join(outDir, 'remediation');
             fs.mkdirSync(remediationDir, { recursive: true });
             fs.writeFileSync(path.join(remediationDir, 'evidence-pack.json'), `${JSON.stringify(pack, null, 2)}\n`);
-            fs.writeFileSync(path.join(remediationDir, 'remediation-report.md'), `# ${candidate.branch}: ${decision.decision}\n\n${remediation}`);
+            fs.writeFileSync(path.join(remediationDir, 'remediation-report.md'), `# ${entry.branch}: ${decision.decision}\n\n${remediation}`);
         }
 
         const report = renderCandidateReport({
-            branch: candidate.branch,
-            sha: candidate.sha,
+            branch: entry.branch,
+            sha: entry.sha,
             decision,
             impact,
             impactError,
@@ -276,7 +386,7 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
         if (!context.dryRun) {
             try {
                 for (const status of decision.statuses) {
-                    await client.setCommitStatus(candidate.sha, { ...status, targetUrl: reportUrl });
+                    await client.setCommitStatus(entry.sha, { ...status, targetUrl: reportUrl });
                 }
                 statusesPosted = true;
             } catch (error) {
@@ -285,8 +395,8 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
         }
 
         const result: CandidateResult = {
-            branch: candidate.branch,
-            sha: candidate.sha,
+            branch: entry.branch,
+            sha: entry.sha,
             baselineSha,
             decision,
             impactOverall: impact?.overall ?? null,

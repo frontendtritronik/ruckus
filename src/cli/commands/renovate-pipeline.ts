@@ -6,7 +6,8 @@
  *
  * Common options: --provider, --repo-url, --base, --work <dir>, --reports <dir>, --dry-run
  * validate only:  --branch <name> (repeatable), --revalidate, --no-registry, --no-release-notes,
- *                 --timeout <minutes>, --trivy <path>
+ *                 --timeout <minutes>, --trivy <path>,
+ *                 --step impact|cve|application|decide (Jenkins: one stage per gate; default: all four)
  */
 import { spawnSync } from 'child_process';
 import * as path from 'path';
@@ -15,7 +16,7 @@ import { createProviderClient } from '../../core/providers/client';
 import { RENOVATE_MIN_NODE, nodeVersionError } from '../../core/renovate';
 import { npmViewFetcher } from '../../core/renovate/impact/manifest-diff';
 import { PipelineArgs, PipelineContext, resolvePipelineContext } from '../../core/renovate/pipeline/context';
-import { CandidateResult, readResults, validateCandidates } from '../../core/renovate/pipeline/gate';
+import { CandidateResult, GATE_STEPS, GateStep, readResults, runGateStep, validateCandidates } from '../../core/renovate/pipeline/gate';
 import { publishResults } from '../../core/renovate/pipeline/publish';
 import { RepoWorkspace, remoteBranchExists } from '../../core/renovate/pipeline/workspace';
 import { GitHubReleaseSource } from '../../core/renovate/release/github-releases';
@@ -29,6 +30,7 @@ export interface PipelineCliArgs extends PipelineArgs {
     releaseNotes: boolean;
     timeoutMinutes?: number;
     trivy?: string;
+    step?: GateStep;
 }
 
 const VALUE_OPTIONS: Record<string, keyof PipelineCliArgs> = {
@@ -47,7 +49,7 @@ export function parsePipelineArgs(args: string[]): PipelineCliArgs {
         };
         if (flags[arg]) { flags[arg]!(); continue; }
         const value = args[i + 1];
-        if (arg !== '--branch' && arg !== '--timeout' && !VALUE_OPTIONS[arg]) throw new Error(`Unknown option '${arg}'.`);
+        if (arg !== '--branch' && arg !== '--timeout' && arg !== '--step' && !VALUE_OPTIONS[arg]) throw new Error(`Unknown option '${arg}'.`);
         if (!value || value.startsWith('--')) throw new Error(`Option ${arg} needs a value.`);
         i++;
         if (arg === '--branch') {
@@ -55,6 +57,10 @@ export function parsePipelineArgs(args: string[]): PipelineCliArgs {
             // RECHECK_BRANCH comes from a Jenkins form: accept only Renovate branch names
             if (!/^renovate\/[\w./@+-]+$/.test(branch) || branch.includes('..')) throw new Error(`'${branch}' is not a Renovate branch name (expected renovate/...).`);
             parsed.branches.push(branch);
+        }
+        else if (arg === '--step') {
+            if (!(GATE_STEPS as readonly string[]).includes(value)) throw new Error(`--step must be one of: ${GATE_STEPS.join(', ')}.`);
+            parsed.step = value as GateStep;
         }
         else if (arg === '--timeout') {
             const minutes = Number(value);
@@ -150,25 +156,34 @@ export async function runValidate(args: PipelineCliArgs): Promise<number> {
     const context = resolvePipelineContext(args);
     const client = createProviderClient({ provider: context.provider, host: context.host, repo: context.repo, token: context.token });
     const workspace = new RepoWorkspace({ root: context.workRoot, repoUrl: context.repoUrl, provider: context.provider, token: context.token, baseBranch: context.baseBranch });
-    if (context.dryRun) logger.warning('Dry run: checks run, but no statuses are posted.');
+    if (context.dryRun && (!args.step || args.step === 'impact' || args.step === 'decide')) logger.warning('Dry run: checks run, but no statuses are posted.');
     // Normally ready since 'prepare'; without Trivy the CVE check of every branch reports the error
-    const trivy = await ensureTrivy({ workRoot: context.workRoot, explicit: args.trivy, log: message => console.log(message) });
-    if (trivy.ok) console.log(`Trivy ${describeTrivy(trivy)}`);
-    else logger.warning(`Trivy: ${trivy.error}`);
+    let trivyExecutable = args.trivy;
+    if (!args.step || args.step === 'cve') {
+        const trivy = await ensureTrivy({ workRoot: context.workRoot, explicit: args.trivy, log: message => console.log(message) });
+        if (trivy.ok) {
+            console.log(`Trivy ${describeTrivy(trivy)}`);
+            trivyExecutable = trivy.executable;
+        } else {
+            logger.warning(`Trivy: ${trivy.error}`);
+        }
+    }
 
-    const results = await validateCandidates({
+    const options: Parameters<typeof validateCandidates>[0] = {
         context,
         client,
         workspace,
         // The project's own .npmrc (Jenkins workspace = checkout of the development branch) applies
         fetchManifest: args.registry ? npmViewFetcher({ cwd: process.cwd() }) : null,
         releaseSource: args.releaseNotes ? new GitHubReleaseSource({ token: releaseNotesToken(context) }) : null,
-        trivyExecutable: trivy.ok ? trivy.executable : args.trivy,
+        trivyExecutable,
         revalidate: args.revalidate,
         only: args.branches,
         timeoutMs: args.timeoutMinutes ? args.timeoutMinutes * 60_000 : undefined,
         log: message => console.log(message)
-    });
+    };
+    const results = args.step ? await runGateStep(args.step, options) : await validateCandidates(options);
+    if (args.step && args.step !== 'decide') return 0;
     printResults(results);
     console.log(`\nReports: ${context.reportsDir}`);
     const unposted = results.filter(r => !context.dryRun && !r.statusesPosted);

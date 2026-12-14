@@ -8,7 +8,7 @@ import { GITHUB_COM_TOKEN_CREDENTIAL, JENKINS_TOKEN_CREDENTIAL, RUCKUS_PACKAGE_S
 import { BranchInfo, CommitStatus, ProviderClient, PullRequestInfo, createProviderClient } from '../core/providers/client';
 import { RENOVATE_PACKAGE } from '../core/renovate';
 import { artifactUrl, botEmailFrom, parseRepoUrl, resolvePipelineContext } from '../core/renovate/pipeline/context';
-import { postPendingStatuses, reusableValidation, validateCandidates } from '../core/renovate/pipeline/gate';
+import { postPendingStatuses, reusableValidation, runGateStep, validateCandidates } from '../core/renovate/pipeline/gate';
 import { publishResults } from '../core/renovate/pipeline/publish';
 import { RepoWorkspace, cloneUrl, gitAuthEnv, remoteBranchExists, safeName } from '../core/renovate/pipeline/workspace';
 import { RUCKUS_STATUS_CONTEXTS, openPrsForEditedBranches } from '../core/renovate/edited-branches';
@@ -35,7 +35,12 @@ describe('gated Jenkinsfile', () => {
     it('runs Renovate twice around the Ruckus check, with status-gated PRs', () => {
         const file = generateJenkinsfile('gitlab', 'group/project', 'gitlab.company.example', 'dev', SETTINGS);
         const stages = [...file.matchAll(/stage\('([^']+)'\)/g)].map(m => m[1]);
-        expect(stages).toEqual(['Prepare', 'Renovate: update branches', 'Ruckus: check branches', 'Renovate: open PRs', 'Ruckus: publish']);
+        expect(stages).toEqual(['Prepare', 'Renovate: update branches', 'Ruckus: dependency impact', 'Ruckus: vulnerabilities', 'Ruckus: install, test, build', 'Ruckus: decide and post statuses', 'Renovate: open PRs', 'Ruckus: publish']);
+        // One gate per stage; only the first picks the branches (RECHECK_BRANCH), every one honours DRY_RUN
+        const steps = [...file.matchAll(/renovate validate --step (\w+) ([^\n']*)/g)].map(m => [m[1], m[2]!.trim()]);
+        expect(steps.map(s => s[0])).toEqual(['impact', 'cve', 'application', 'decide']);
+        expect(steps.every(s => s[1]!.includes('DRY_RUN'))).toBe(true);
+        expect(steps.filter(s => s[1]!.includes('RECHECK_BRANCH')).map(s => s[0])).toEqual(['impact']);
         expect(file.match(new RegExp(`npx --yes ${RENOVATE_PACKAGE.replace(/\./g, '\\.')} group/project`, 'g'))).toHaveLength(2);
         expect(renovateConfig(file)).toMatchObject({ prCreation: 'status-success', automerge: false, dependencyDashboard: { enabled: true } });
         expect(file).toContain(`credentials('${JENKINS_TOKEN_CREDENTIAL}')`);
@@ -74,6 +79,8 @@ describe('pipeline arguments and context', () => {
         const args = parsePipelineArgs(['--dry-run', '--branch', 'renovate/a', '--branch', 'renovate/b', '--base', 'dev', '--timeout', '15', '--no-registry']);
         expect(args).toMatchObject({ dryRun: true, branches: ['renovate/a', 'renovate/b'], base: 'dev', timeoutMinutes: 15, registry: false, releaseNotes: true });
         expect(() => parsePipelineArgs(['--nope'])).toThrow(/Unknown option/);
+        expect(parsePipelineArgs(['--step', 'cve']).step).toBe('cve');
+        expect(() => parsePipelineArgs(['--step', 'build'])).toThrow(/--step must be one of: impact, cve, application, decide/);
         expect(() => parsePipelineArgs(['--base'])).toThrow(/needs a value/);
         expect(() => parsePipelineArgs(['--timeout', 'x'])).toThrow(/minutes/);
         expect(parsePipelineArgs(['--branch', ' renovate/@types/node-22.x ']).branches).toEqual(['renovate/@types/node-22.x']);
@@ -525,6 +532,40 @@ describe('validate and publish against a local repository', () => {
         expect(remoteBranchExists({ ...options, branch: 'dev' })).toBe(true);
         expect(remoteBranchExists({ ...options, branch: 'develop' })).toBe(false);
     });
+
+    it('runs the gates as separate steps, like the Jenkins stages', async () => {
+        const client = new FakeClient();
+        const context = resolvePipelineContext({ provider: 'github', repoUrl: 'https://github.com/o/app', base: 'dev', work: path.join(root, 'work-steps'), reports: path.join(root, 'reports-steps') }, { RENOVATE_TOKEN: 't', BUILD_URL: 'https://jenkins.example/job/r/5/' }, root);
+        const workspace = new RepoWorkspace({ root: context.workRoot, repoUrl: context.repoUrl, provider: 'github', token: 't', baseBranch: 'dev', remoteOverride: remote });
+        const logs: string[] = [];
+        const scanner = (o: { outputFile: string }) => { fs.writeFileSync(o.outputFile, '{"Results":[]}'); return { ok: true }; };
+        const options = { context, client, workspace, fetchManifest: null, releaseSource: null, scanner, log: (m: string) => logs.push(m) };
+
+        await expect(runGateStep('decide', options)).rejects.toThrow(/No checks in progress: run 'ruckus renovate validate --step impact'/);
+
+        expect(await runGateStep('impact', options)).toEqual([]);
+        expect(logs.join('\n')).toMatch(/Dependency impact:\n   renovate\/broken @ \w{7}: /);
+        // 'pending' is on every branch from the first stage on
+        expect(client.history.filter(h => h.state === 'pending')).toHaveLength(6);
+        expect(client.history.every(h => h.state === 'pending')).toBe(true);
+
+        // A stage of another build does not pick up this run's state
+        await expect(runGateStep('cve', { ...options, context: { ...context, buildUrl: 'https://jenkins.example/job/r/6/' } })).rejects.toThrow(/belong to another build/);
+
+        await runGateStep('cve', options);
+        expect(logs.join('\n')).toContain('New vulnerabilities (HIGH/CRITICAL block):\n   renovate/broken: PASSED\n   renovate/good: PASSED');
+        await runGateStep('application', options);
+        expect(logs.join('\n')).toMatch(/Install, test and build:\n   renovate\/broken: failed at npm run test/);
+        expect(client.history.every(h => h.state === 'pending')).toBe(true);
+
+        const results = await runGateStep('decide', options);
+        expect(results.map(r => [r.branch, r.decision.decision])).toEqual([['renovate/broken', 'BLOCKED'], ['renovate/good', 'PASSED']]);
+        expect(client.history.filter(h => h.state !== 'pending')).toHaveLength(6);
+        expect(fs.existsSync(path.join(context.reportsDir, 'renovate-broken', 'remediation', 'remediation-report.md'))).toBe(true);
+        expect(fs.existsSync(path.join(context.reportsDir, 'renovate-good', 'validation.log'))).toBe(true);
+        // The state is gone: a stray later stage cannot reuse it
+        await expect(runGateStep('decide', options)).rejects.toThrow(/No checks in progress/);
+    }, 120_000);
 
     it('posts statuses per candidate, then reports on open PRs', async () => {
         const client = new FakeClient();

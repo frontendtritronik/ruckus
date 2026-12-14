@@ -426,7 +426,8 @@ This is a second credential, separate from `renovate-token-id`: the Secret text 
    - the Renovate version number (from `npx renovate@45.25.3 --version`: `45.25.3`)
    - `Agent is ready.` from `ruckus renovate prepare`
    - unless you did Step 2b or the repository is on github.com: a `WARNING: Jenkins credential 'github-com-token-id' not found` line (harmless)
-   - in "Ruckus: check branches": one block per `renovate/*` branch ending with `decision: PASSED`, `MANUAL_REVIEW`, `UNKNOWN` or `BLOCKED`, then a summary
+   - in the three check stages ("Ruckus: dependency impact", "Ruckus: vulnerabilities", "Ruckus: install, test, build"): one line per `renovate/*` branch with that check's result
+   - in "Ruckus: decide and post statuses": one block per branch ending with `decision: PASSED`, `MANUAL_REVIEW`, `UNKNOWN` or `BLOCKED`, then a summary
    - no `ERROR` lines in the two Renovate stages
 3. Check your Git provider:
    - The commits of `renovate/*` branches carry three statuses: `ruckus/dependency-impact`, `ruckus/cve-delta` and `ruckus/application`.
@@ -445,13 +446,16 @@ The old branch is no longer needed after the merge.
 
 ### How the Jenkins job decides
 
-Each run has five stages:
+Each run has eight stages:
 
 | Stage | What happens |
 |-------|--------------|
 | Prepare | Installs its own copy of Ruckus (never the one in your `package.json`), checks Node.js, npm and git, and downloads Trivy if the agent has none |
 | Renovate: update branches | Renovate creates and updates `renovate/*` branches. It opens no PR yet. |
-| Ruckus: check branches | `ruckus renovate validate` checks every `renovate/*` branch against the point where it left the development branch, and posts three commit statuses |
+| Ruckus: dependency impact | Picks the `renovate/*` branches to check, marks their three statuses "pending", and analyzes each update's impact on your code |
+| Ruckus: vulnerabilities | Scans each branch and the point where it left the development branch with Trivy, and compares |
+| Ruckus: install, test, build | Runs install, `test` and `build` on each branch (and on the development branch when one fails) |
+| Ruckus: decide and post statuses | Combines the three results per branch, writes the reports and fix guides, and posts the three commit statuses |
 | Renovate: open PRs | Renovate opens a PR for every branch whose statuses are all green (at most the "new PRs per run" from `init`) |
 | Ruckus: publish | `ruckus renovate publish` adds the report comment and labels to those PRs, and opens PRs for branches you fixed (below) |
 
@@ -474,7 +478,9 @@ The result per branch:
 | UNKNOWN, the development branch fails the same check | red | none; fix the development branch first |
 | BLOCKED | red | none; the branch stays listed on the Dependency Dashboard |
 
-While a branch is being checked, its commit shows all three statuses as "pending" (for example "Scanning for new vulnerabilities…"), linked to the build's console log. The results replace them when the check of that branch finishes.
+Each check is its own stage, so the stage view shows how long each one took, and each stage's log lists every branch's result for that check. All three checks are always run for every branch; the decision is made only in the last of the four stages.
+
+While the checks run, each commit shows all three statuses as "pending" (for example "Scanning for new vulnerabilities…"), linked to the build's console log. The results replace them in the "decide and post statuses" stage. Running `ruckus renovate validate` yourself still does all four steps in one go.
 
 Every branch is checked again on every run, because new vulnerabilities are published daily. Only a passed install/test/build of the same commit is reused, so unchanged branches are fast.
 
@@ -550,7 +556,7 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | `[✗] Repo ... branch 'dev' does not exist` | The development branch was renamed or deleted. The job stops before Renovate runs, because Renovate would otherwise delete every `renovate/*` branch and close their PRs. Run `ruckus renovate automate` again. |
 | `[✗] git ... (needs 2.31 or newer)` | Update Git for Windows (or git) on the agent. |
 | `ruckus/cve-delta` red with "Trivy ... failed" or a database error | The agent cannot download the vulnerability database. Allow outbound access to `mirror.gcr.io` / `ghcr.io`, or ask the administrator about a mirror. |
-| A commit stays on "pending" | The run was interrupted (stopped, timed out, agent restarted) while checking that branch, or the results could not be posted even after retries. No PR opens while a check is pending; the next run replaces the statuses. Use `RECHECK_BRANCH` to fix it right away. |
+| A commit stays on "pending" | The run was interrupted (stopped, timed out, agent restarted) before the "decide and post statuses" stage, or the results could not be posted even after retries. No PR opens while a check is pending; the next run replaces the statuses. Use `RECHECK_BRANCH` to fix it right away. |
 | `Statuses could not be posted` | The token from Step 2 cannot set commit statuses. Give it that permission. |
 | A branch is green but no PR opened | The "new PRs per run" limit from `init` was reached; the next run opens more. Also check that no other required status on that commit is pending. |
 | `Branch not found` with `RECHECK_BRANCH` | Use the full branch name, for example `renovate/axios-1.x`, as shown on the Dashboard. |
