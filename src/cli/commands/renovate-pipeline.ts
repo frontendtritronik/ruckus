@@ -49,7 +49,12 @@ export function parsePipelineArgs(args: string[]): PipelineCliArgs {
         if (arg !== '--branch' && arg !== '--timeout' && !VALUE_OPTIONS[arg]) throw new Error(`Unknown option '${arg}'.`);
         if (!value || value.startsWith('--')) throw new Error(`Option ${arg} needs a value.`);
         i++;
-        if (arg === '--branch') parsed.branches.push(value);
+        if (arg === '--branch') {
+            const branch = value.trim();
+            // RECHECK_BRANCH comes from a Jenkins form: accept only Renovate branch names
+            if (!/^renovate\/[\w./@+-]+$/.test(branch) || branch.includes('..')) throw new Error(`'${branch}' is not a Renovate branch name (expected renovate/...).`);
+            parsed.branches.push(branch);
+        }
         else if (arg === '--timeout') {
             const minutes = Number(value);
             if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('--timeout needs a number of minutes.');

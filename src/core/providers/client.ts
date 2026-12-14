@@ -42,8 +42,16 @@ export interface ProviderClient {
     findPullRequest(headBranch: string): Promise<PullRequestInfo | null>;
     createPullRequest(input: { headBranch: string; baseBranch: string; title: string; body: string }): Promise<PullRequestInfo>;
     addLabels(prNumber: number, labels: string[]): Promise<void>;
-    /** Creates the comment, or updates the earlier one that contains the same marker (one report per PR) */
-    upsertComment(prNumber: number, marker: string, body: string): Promise<void>;
+    /**
+     * Creates the comment, or updates the earlier one that contains the same marker (one report per PR).
+     * target 'issue' comments on an issue instead of a PR/MR (differs on GitLab). With onlyUpdate, nothing
+     * is created when no earlier comment exists.
+     */
+    upsertComment(number: number, marker: string, body: string, options?: { target?: 'pr' | 'issue'; onlyUpdate?: boolean }): Promise<void>;
+    /** Body of the earlier comment that contains the marker, or null */
+    findComment(number: number, marker: string, options?: { target?: 'pr' | 'issue' }): Promise<string | null>;
+    /** Number and URL of the open issue with exactly this title (e.g. Renovate's 'Dependency Dashboard'), or null */
+    findOpenIssue(title: string): Promise<{ number: number; url: string } | null>;
 }
 
 export class ProviderError extends Error {
@@ -83,8 +91,24 @@ const MAX_PAGES = 20;
 // Provider descriptions are short (GitHub: 140 characters)
 const MAX_DESCRIPTION = 140;
 
-export function createProviderClient(options: { provider: string; host: string; repo: string; token: string }): ProviderClient {
+/** HTTP statuses worth retrying: rate limits and server errors (GitHub's secondary rate limit answers 403) */
+export function isTransientStatus(status: number, body = ''): boolean {
+    return status === 429 || status >= 500 || (status === 403 && /secondary rate limit|abuse/i.test(body));
+}
+
+export function createProviderClient(options: {
+    provider: string;
+    host: string;
+    repo: string;
+    token: string;
+    /** Delay before retry n (1-based), in ms; tests pass () => 0 */
+    retryDelay?: (attempt: number) => number;
+    fetchImpl?: typeof fetch;
+}): ProviderClient {
     const { provider, host, repo, token } = options;
+    const doFetch = options.fetchImpl ?? fetch;
+    const retryDelay = options.retryDelay ?? ((attempt: number) => 1000 * 2 ** attempt);
+    const RETRIES = 3;
     if (!isSupportedProvider(provider)) throw new Error(`Unsupported provider '${provider}'.`);
 
     const api = apiBaseUrl(provider, host);
@@ -92,15 +116,32 @@ export function createProviderClient(options: { provider: string; host: string; 
     const project = `/projects/${encodeURIComponent(repo)}`;
     const repoPath = `/repos/${repo}`;
 
-    async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-        const response = await fetch(`${api}${path}`, {
-            method,
-            headers,
-            body: body === undefined ? undefined : JSON.stringify(body)
-        });
-        if (!response.ok) {
+    /**
+     * Reads, and writes that are safe to repeat (commit statuses), retry transient failures. Creating PRs,
+     * comments or labels does not: a request that failed on the way back may have succeeded.
+     */
+    async function request<T>(method: string, path: string, body?: unknown, options: { retry?: boolean } = {}): Promise<T> {
+        const retry = options.retry ?? method === 'GET';
+        let response: Response | undefined;
+        for (let attempt = 0; ; attempt++) {
+            try {
+                response = await doFetch(`${api}${path}`, {
+                    method,
+                    headers,
+                    body: body === undefined ? undefined : JSON.stringify(body)
+                });
+            } catch (error) {
+                if (!retry || attempt >= RETRIES) throw new ProviderError(`${provider} API ${method} ${path} failed: ${(error as Error).message}`, 0);
+                await new Promise(resolve => setTimeout(resolve, retryDelay(attempt + 1)));
+                continue;
+            }
+            if (response.ok) break;
             let detail = '';
             try { detail = (await response.text()).slice(0, 300); } catch { /* ignore */ }
+            if (retry && attempt < RETRIES && isTransientStatus(response.status, detail)) {
+                await new Promise(resolve => setTimeout(resolve, retryDelay(attempt + 1)));
+                continue;
+            }
             throw new ProviderError(`${provider} API ${method} ${path} failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`, response.status);
         }
         if (response.status === 204) return undefined as T;
@@ -180,7 +221,7 @@ export function createProviderClient(options: { provider: string; host: string; 
                     name: status.context,
                     description,
                     ...(status.targetUrl ? { target_url: status.targetUrl } : {})
-                });
+                }, { retry: true });
                 return;
             }
             await request('POST', `${repoPath}/statuses/${sha}`, {
@@ -188,7 +229,7 @@ export function createProviderClient(options: { provider: string; host: string; 
                 context: status.context,
                 description,
                 ...(status.targetUrl ? { target_url: status.targetUrl } : {})
-            });
+            }, { retry: true });
         },
 
         async findPullRequest(headBranch) {
@@ -239,19 +280,41 @@ export function createProviderClient(options: { provider: string; host: string; 
             await request('POST', `${repoPath}/issues/${prNumber}/labels`, { labels: ids });
         },
 
-        async upsertComment(prNumber, marker, body) {
+        async upsertComment(number, marker, body, options = {}) {
             const text = body.includes(marker) ? body : `${marker}\n${body}`;
             if (provider === 'gitlab') {
-                const notes = await paged<any>(`${project}/merge_requests/${prNumber}/notes?sort=asc`);
+                const kind = options.target === 'issue' ? 'issues' : 'merge_requests';
+                const notes = await paged<any>(`${project}/${kind}/${number}/notes?sort=asc`);
                 const previous = notes.find(n => typeof n.body === 'string' && n.body.includes(marker));
-                if (previous) await request('PUT', `${project}/merge_requests/${prNumber}/notes/${previous.id}`, { body: text });
-                else await request('POST', `${project}/merge_requests/${prNumber}/notes`, { body: text });
+                if (previous) await request('PUT', `${project}/${kind}/${number}/notes/${previous.id}`, { body: text });
+                else if (!options.onlyUpdate) await request('POST', `${project}/${kind}/${number}/notes`, { body: text });
                 return;
             }
-            const comments = await paged<any>(`${repoPath}/issues/${prNumber}/comments`, provider === 'gitea' ? 50 : 100);
+            // GitHub and Gitea: PRs are issues, so both use the issue comment API
+            const comments = await paged<any>(`${repoPath}/issues/${number}/comments`, provider === 'gitea' ? 50 : 100);
             const previous = comments.find(c => typeof c.body === 'string' && c.body.includes(marker));
             if (previous) await request('PATCH', `${repoPath}/issues/comments/${previous.id}`, { body: text });
-            else await request('POST', `${repoPath}/issues/${prNumber}/comments`, { body: text });
+            else if (!options.onlyUpdate) await request('POST', `${repoPath}/issues/${number}/comments`, { body: text });
+        },
+
+        async findComment(number, marker, options = {}) {
+            const raw = provider === 'gitlab'
+                ? await paged<any>(`${project}/${options.target === 'issue' ? 'issues' : 'merge_requests'}/${number}/notes?sort=asc`)
+                : await paged<any>(`${repoPath}/issues/${number}/comments`, provider === 'gitea' ? 50 : 100);
+            const match = raw.find(c => typeof c.body === 'string' && c.body.includes(marker));
+            return match ? match.body : null;
+        },
+
+        async findOpenIssue(title) {
+            const query = encodeURIComponent(title);
+            const raw = provider === 'gitlab'
+                ? await paged<any>(`${project}/issues?state=opened&in=title&search=${query}`)
+                : provider === 'gitea'
+                    ? await paged<any>(`${repoPath}/issues?state=open&type=issues&q=${query}`, 50)
+                    : await paged<any>(`${repoPath}/issues?state=open`);
+            const match = raw.find(i => i.title === title && !i.pull_request);
+            if (!match) return null;
+            return provider === 'gitlab' ? { number: match.iid, url: match.web_url } : { number: match.number, url: match.html_url };
         }
     };
 }

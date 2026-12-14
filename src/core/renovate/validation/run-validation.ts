@@ -146,8 +146,8 @@ export async function validateApplication(options: { dir: string; logFile: strin
             return { status: 'error', error: `'${step.command.split(' ')[0]}' is not available on this agent` };
         }
         ran.push(stepLabel(step.command));
-        if (outcome.timedOut) return { status: 'failed', ran, failedStep: `${stepLabel(step.command)} (timed out)` };
-        if (outcome.exitCode !== 0) return { status: 'failed', ran, failedStep: stepLabel(step.command) };
+        if (outcome.timedOut) return { status: 'failed', ran, failedStep: `${stepLabel(step.command)} (timed out)`, failedStepName: step.name };
+        if (outcome.exitCode !== 0) return { status: 'failed', ran, failedStep: stepLabel(step.command), failedStepName: step.name };
     }
     return { status: 'passed', ran };
 }

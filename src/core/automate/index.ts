@@ -403,6 +403,7 @@ pipeline {
     }
     parameters {
         booleanParam(name: 'DRY_RUN', defaultValue: false, description: 'Check everything, but change nothing: no branches, statuses, PRs or comments.')
+        string(name: 'RECHECK_BRANCH', defaultValue: '', description: 'Optional: check only this renovate/* branch now (for example after pushing a fix). Renovate does not update branches in this run.')
     }
     environment {
         RENOVATE_TOKEN = credentials('${JENKINS_TOKEN_CREDENTIAL}')
@@ -427,13 +428,14 @@ ${envLines}
             }
         }
         stage('Renovate: update branches') {
+            when { expression { !params.RECHECK_BRANCH?.trim() } }
             steps {
                 ${wrap(renovate)}
             }
         }
         stage('Ruckus: check branches') {
             steps {
-                ${wrap(`sh '"$RUCKUS" renovate validate ${dryRunFlag}'`)}
+                ${wrap(`sh '"$RUCKUS" renovate validate ${dryRunFlag} \${RECHECK_BRANCH:+--branch "$RECHECK_BRANCH"}'`)}
             }
         }
         stage('Renovate: open PRs') {

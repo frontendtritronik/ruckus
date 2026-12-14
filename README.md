@@ -416,7 +416,9 @@ This is a second credential, separate from `renovate-token-id`: the Secret text 
 
 ### Step 4: Run it and verify
 
-1. Click **Build Now**. The first build is required: Jenkins only registers the cron trigger after it has read the Jenkinsfile once. From the second build on, **Build with Parameters** shows a `DRY_RUN` checkbox: it runs every check but changes nothing (no branches, statuses, PRs or comments).
+1. Click **Build Now**. The first build is required: Jenkins only registers the cron trigger after it has read the Jenkinsfile once. From the second build on, **Build with Parameters** shows two options:
+   - `DRY_RUN`: runs every check but changes nothing (no branches, statuses, PRs or comments).
+   - `RECHECK_BRANCH`: checks only this `renovate/*` branch now, for example right after pushing a fix (see "Fixing a blocked update"). Renovate does not update branches in such a run.
 2. Open the build and choose Console Output. A healthy run shows:
    - `node --version` printing `v24.22.3` or newer
    - the Renovate version number (from `npx renovate@45.25.3 --version`: `45.25.3`)
@@ -428,7 +430,8 @@ This is a second credential, separate from `renovate-token-id`: the Secret text 
    - The commits of `renovate/*` branches carry three statuses: `ruckus/dependency-impact`, `ruckus/cve-delta` and `ruckus/application`.
    - Pull/merge requests only for branches whose statuses are all green, targeting the **development branch** (not `main`), each with a "Ruckus dependency check" comment.
    - A "Dependency Dashboard" issue.
-   - The build's **Artifacts** contain `ruckus-reports/`, one folder per branch with `report.md`, the impact and CVE reports, and `validation.log`.
+   - The build's **Artifacts** contain `ruckus-reports/`, one folder per branch with `report.md`, the impact and CVE reports, and `validation.log`. Blocked branches also get `remediation/remediation-report.md` (the fix guide) and `remediation/evidence-pack.json` (the same evidence, machine-readable).
+   - When an update is blocked: a "Ruckus: updates without a PR" comment on the Dependency Dashboard issue.
 4. Check the trigger: the job page (or Configure > Triggers) should now show the schedule. The next build starts by itself at the scheduled time (default: every day at 23:59, Asia/Jakarta). The timezone is set inside the cron spec, so it does not depend on the Jenkins server's timezone.
 
 ### Step 5: Merge the setup PR and switch the job to the dev branch
@@ -456,7 +459,7 @@ The three checks, each a commit status:
 |--------|----------|
 | `ruckus/dependency-impact` | The analysis could not run, or a changed API your code uses comes with a failing install/test/build (confirmed impact). A likely or potential impact, or a major update, adds the `needs-review` label but does not block. |
 | `ruckus/cve-delta` | The update adds a new HIGH or CRITICAL vulnerability (also one without a fix yet), or Trivy could not run. LOW and MEDIUM are listed for information. Vulnerabilities that already exist on the development branch never block. |
-| `ruckus/application` | `npm ci` / `yarn install --frozen-lockfile`, the `test` script or the `build` script fails. Scripts that do not exist in `package.json` are skipped; the report lists what ran. No secrets are passed to these scripts. |
+| `ruckus/application` | `npm ci` / `yarn install --frozen-lockfile`, the `test` script or the `build` script fails. Scripts that do not exist in `package.json` are skipped; the report lists what ran. No secrets are passed to these scripts. When a branch fails, the same checks run on the development branch (see "When the development branch itself is broken"). |
 
 The result per branch:
 
@@ -466,22 +469,63 @@ The result per branch:
 | MANUAL_REVIEW (major update, or a likely impact on your code) | all green | opened with the `needs-review` label |
 | UNKNOWN, missing evidence (for example no release notes) | all green | opened with the `needs-review` label |
 | UNKNOWN, a check could not run | red | none; the next run tries again |
+| UNKNOWN, the development branch fails the same check | red | none; fix the development branch first |
 | BLOCKED | red | none; the branch stays listed on the Dependency Dashboard |
+
+While a branch is being checked, its commit shows all three statuses as "pending" (for example "Scanning for new vulnerabilities…"), linked to the build's console log. The results replace them when the check of that branch finishes.
 
 Every branch is checked again on every run, because new vulnerabilities are published daily. Only a passed install/test/build of the same commit is reused, so unchanged branches are fast.
 
+### When the development branch itself is broken
+
+If the development branch already fails its own install, test or build, every Renovate branch made from it fails too, and none of those failures says anything about the update. So when a branch fails, Ruckus runs the same checks on the development commit the branch started from (the "baseline"):
+
+| Baseline | Result |
+|----------|--------|
+| Passes | The update broke it: **BLOCKED**, with the fix guide |
+| Fails later than the branch (for example the branch fails `npm ci`, the baseline only fails `npm run build`) | The update broke something too: **BLOCKED** |
+| Fails at the same step or earlier | **The update cannot be judged.** Red status, no PR, and the guide says: fix the development branch, nothing to change on the Renovate branch. The Dashboard comment shows a warning and marks the branch "🔧 development branch broken". |
+
+Once the development branch is fixed, branches made from the broken commit still contain the problem, because Renovate only rebases on conflicts. Ruckus notices this, because the current development branch passes while the branch's starting commit doesn't. It marks those branches "🔄 branch needs updating", and the guide gives the one way that fits the branch:
+
+- **It has a PR:** tick the "rebase/retry" checkbox in the PR description. Renovate rebuilds the branch on its next run.
+- **No PR, only Renovate's commits:** delete the branch (`git push origin --delete renovate/...`). Renovate recreates it on its next run.
+- **Someone committed to it:** merge the development branch into it.
+
+Don't delete a branch that has a PR, and don't close the PR: Renovate treats a closed PR as "skip this version" and won't recreate it. If that happened, tick the update's box under "Ignored or Blocked" on the Dependency Dashboard to get it back.
+
+The baseline is checked only when a branch fails, and each development commit only once. Results are kept in `.ruckus/baseline-cache.json` in the job's workspace, and the logs are in the build artifacts under `ruckus-reports/_baseline/`.
+
 ### Fixing a blocked update
 
-When an update is blocked, the fix goes directly on Renovate's branch:
+A blocked update has no PR. You find it in three places:
 
-1. Open the build's `ruckus-reports/<branch>/report.md` (or the status link on the commit) to see why.
-2. Check out the branch, for example `git checkout renovate/axios-1.x`.
-3. Commit the fix with your own Git identity and push it.
-4. Wait for the next Jenkins run. Ruckus checks your commit like any other; when all three statuses are green, Ruckus opens the PR (Renovate does not open PRs for branches a person changed).
+- the Dependency Dashboard issue, where Ruckus keeps one comment listing every update without a PR, why, and a "how to fix" link;
+- the red `ruckus/*` status on the branch's latest commit (its link opens the report in Jenkins);
+- the build artifacts: `ruckus-reports/<branch>/remediation/remediation-report.md`.
+
+If the branch already had a PR (for example after a fix that made things worse), the same guide is posted on that PR.
+
+The guide is specific to the problem:
+
+| Problem | What the guide gives you |
+|---------|--------------------------|
+| New HIGH/CRITICAL vulnerability | The CVE, the version that fixes it, the direct dependency that pulls the package in, and the command or `overrides` / `resolutions` entry to use |
+| Install, test or build failed | The failing command and the error lines from its log |
+| A breaking change hits your code | The breaking-change notes, the files and lines that use the changed API, and the migration guide |
+
+It always ends with the commands to reproduce the checks locally, push the fix, and re-check. The fix goes directly on Renovate's branch:
+
+1. Check out the branch, for example `git checkout renovate/axios-1.x`, and run the commands from the guide to reproduce the failure.
+2. Fix it by changing code or `package.json`. Let npm or Yarn regenerate the lockfile; never edit it by hand. Don't delete tests or relax security settings to get green.
+3. Commit with your own Git identity and push.
+4. Re-check: wait for the next scheduled run, or in Jenkins use **Build with Parameters** with `RECHECK_BRANCH` set to the branch name. When all three statuses are green, Ruckus opens the PR (Renovate does not open PRs for branches a person changed) and removes the branch from the Dashboard comment.
+
+If you would rather not take the update yet, leave the branch as it is: it stays blocked, without a PR, and Renovate moves it to a newer version when one is released, which Ruckus then checks again. If it has a PR, closing the PR tells Renovate to skip that version.
 
 Because Renovate commits under its own bot identity, it sees your commit and leaves the branch alone from then on. It no longer rebases or updates that branch. If you close such a PR without merging, Ruckus does not open it again.
 
-> **Upgrading from an earlier Ruckus:** branches that Renovate created before this version were committed under the token owner's name, so Renovate now treats them as edited by a person. Their PRs stay open and can be merged as usual, and Renovate posts a one-time "Edited/Blocked" comment on each. To let Renovate take a PR over again, tick its rebase/retry checkbox, or close the PR and delete its branch: Renovate recreates it on the next run. `ruckus renovate automate` prints this notice when it upgrades a repository that has open Renovate PRs.
+> **Upgrading from an earlier Ruckus:** branches that Renovate created before this version were committed under the token owner's name, so Renovate now treats them as edited by a person. Their PRs stay open and can be merged as usual, and Renovate posts a one-time "Edited/Blocked" comment on each. To let Renovate take a PR over again, tick its rebase/retry checkbox: Renovate rebuilds the branch on the next run. Don't close the PR (or delete its branch, which closes the PR) to reset it: Renovate treats a closed PR as "skip this version". `ruckus renovate automate` prints this notice when it upgrades a repository that has open Renovate PRs.
 
 ### Troubleshooting
 
@@ -503,8 +547,13 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | `[✗] Repo ... branch 'dev' does not exist` | The development branch was renamed or deleted. The job stops before Renovate runs, because Renovate would otherwise delete every `renovate/*` branch and close their PRs. Run `ruckus renovate automate` again. |
 | `[✗] git ... (needs 2.31 or newer)` | Update Git for Windows (or git) on the agent. |
 | `ruckus/cve-delta` red with "Trivy ... failed" or a database error | The agent cannot download the vulnerability database. Allow outbound access to `mirror.gcr.io` / `ghcr.io`, or ask the administrator about a mirror. |
+| A commit stays on "pending" | The run was interrupted (stopped, timed out, agent restarted) while checking that branch, or the results could not be posted even after retries. No PR opens while a check is pending; the next run replaces the statuses. Use `RECHECK_BRANCH` to fix it right away. |
 | `Statuses could not be posted` | The token from Step 2 cannot set commit statuses. Give it that permission. |
 | A branch is green but no PR opened | The "new PRs per run" limit from `init` was reached; the next run opens more. Also check that no other required status on that commit is pending. |
+| `Branch not found` with `RECHECK_BRANCH` | Use the full branch name, for example `renovate/axios-1.x`, as shown on the Dashboard. |
+| The Dashboard comment still lists a branch you fixed | It is updated when that branch is checked again: re-check it with `RECHECK_BRANCH`, or wait for the next run. |
+| Every update says "development branch broken" | The development branch fails its own install, test or build. Run `npm ci` and the `test` / `build` scripts on it locally (the error lines are in the guide), fix it, then update the branches as described in "When the development branch itself is broken". |
+| An update disappeared after its branch was deleted | Its PR was closed with the branch, and Renovate skips closed updates. Tick it under "Ignored or Blocked" on the Dependency Dashboard. |
 | `ruckus/application` red only in Jenkins | The project needs something the agent lacks (a private registry login, a browser for tests, more memory). See `validation.log` in the build artifacts. |
 | Changed the schedule in `init` | Run `ruckus renovate automate` again, merge the PR, and run the job once so Jenkins picks up the new trigger. |
 

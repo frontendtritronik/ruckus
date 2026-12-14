@@ -513,8 +513,8 @@ async function printIdentityMigrationNotice(provider: string, host: string, repo
     console.log('   under your token, so Renovate treats them as edited by a person:');
     console.log('     - it stops updating them and posts a one-time "Edited/Blocked" comment on each PR;');
     console.log('     - the PRs stay open and can still be reviewed and merged.');
-    console.log("   To hand a PR back to Renovate, tick its 'rebase/retry' checkbox, or close it and delete its branch");
-    console.log('   (Renovate recreates it on the next run).\n');
+    console.log("   To hand a PR back to Renovate, tick its 'rebase/retry' checkbox: Renovate rebuilds the branch on the next run.");
+    console.log('   Do not close such a PR to reset it: Renovate treats a closed PR as "skip this version".\n');
 }
 
 async function handlePipeline(command: 'prepare' | 'validate' | 'publish', args: string[]): Promise<void> {

@@ -221,7 +221,9 @@ describe('PRs for edited Renovate branches', () => {
             findPullRequest: async name => { const pr = branch(name).pr; return pr ? { number: 1, url: '', title: '', headBranch: name, baseBranch: 'dev', state: pr } : null; },
             createPullRequest: async input => { created.push(input.headBranch); return { number: 2, url: 'u', title: input.title, headBranch: input.headBranch, baseBranch: input.baseBranch, state: 'open' }; },
             addLabels: async () => {},
-            upsertComment: async () => {}
+            upsertComment: async () => {},
+            findOpenIssue: async () => null,
+            findComment: async () => null
         };
         return { client, created };
     }

@@ -26,6 +26,8 @@ export interface PipelineContext {
     prLimit?: number;
     /** Jenkins build page, used to link statuses to the archived reports */
     buildUrl?: string;
+    /** Jenkins job page, for 'Build with Parameters' links */
+    jobUrl?: string;
 }
 
 export interface PipelineArgs {
@@ -83,7 +85,8 @@ export function resolvePipelineContext(args: PipelineArgs, env: NodeJS.ProcessEn
         reportsDir: path.resolve(cwd, args.reports ?? 'ruckus-reports'),
         dryRun: args.dryRun ?? false,
         prLimit: prLimitFrom(env, () => fromConfigSafeLimit(fromConfig)),
-        buildUrl: env.BUILD_URL || undefined
+        buildUrl: env.BUILD_URL || undefined,
+        jobUrl: env.JOB_URL || undefined
     };
 }
 

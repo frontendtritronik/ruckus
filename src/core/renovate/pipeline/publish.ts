@@ -8,9 +8,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ProviderClient } from '../../providers/client';
 import { EditedBranchOutcome, openPrsForEditedBranches } from '../edited-branches';
-import { REPORT_MARKER } from '../reporting/markdown-renderer';
+import { DASHBOARD_MARKER, DASHBOARD_TITLE, DashboardRow, REPORT_MARKER, mergeDashboardRows, parseDashboardRows, renderDashboardComment } from '../reporting/markdown-renderer';
 import { CandidateResult } from './gate';
-import { PipelineContext } from './context';
+import { getsNoPullRequest } from '../reporting/status-policy';
+import { PipelineContext, artifactUrl } from './context';
 import { RENOVATE_BRANCH_PREFIX } from './workspace';
 
 export interface PublishedRow {
@@ -25,7 +26,7 @@ export async function publishResults(options: {
     client: ProviderClient;
     results: CandidateResult[];
     log?: (message: string) => void;
-}): Promise<{ edited: EditedBranchOutcome[]; rows: PublishedRow[] }> {
+}): Promise<{ edited: EditedBranchOutcome[]; rows: PublishedRow[]; dashboard: string }> {
     const { context, client, results } = options;
     const log = options.log ?? (() => {});
 
@@ -68,5 +69,42 @@ export async function publishResults(options: {
             row.action = `could not post: ${(error as Error).message.slice(0, 120)}`;
         }
     }
-    return { edited, rows };
+    const dashboard = await updateDashboard(context, client, results, [...heads.keys()]);
+    log(`Dependency Dashboard: ${dashboard}`);
+    return { edited, rows, dashboard };
+}
+
+/** Rows for every checked branch that gets no PR: BLOCKED, or a check that could not run. */
+export function dashboardRows(context: Pick<PipelineContext, 'buildUrl'>, results: CandidateResult[]): DashboardRow[] {
+    return results
+        .filter(r => getsNoPullRequest(r.decision))
+        .map(r => ({
+            branch: r.branch,
+            decision: r.decision.decision,
+            retry: r.decision.unknownReason === 'tool-failure',
+            ...(r.decision.baselineProblem ? { problem: r.decision.baselineProblem } : {}),
+            reasons: r.decision.reasons,
+            reportUrl: artifactUrl(context, `${r.folder}/${r.remediation ? 'remediation/remediation-report.md' : 'report.md'}`)
+        }));
+}
+
+async function updateDashboard(context: PipelineContext, client: ProviderClient, results: CandidateResult[], branches: string[]): Promise<string> {
+    if (context.dryRun) return 'dry run, not updated';
+    const checked = new Set(results.map(r => r.branch));
+    const partial = branches.some(b => !checked.has(b));
+    try {
+        const issue = await client.findOpenIssue(DASHBOARD_TITLE);
+        if (!issue) return `no open '${DASHBOARD_TITLE}' issue found`;
+        let rows = dashboardRows(context, results);
+        // A re-check of some branches updates only their rows; other rows stay until the next full run
+        if (partial) {
+            const previous = parseDashboardRows(await client.findComment(issue.number, DASHBOARD_MARKER, { target: 'issue' }));
+            rows = mergeDashboardRows(previous, rows, checked, new Set(branches));
+        }
+        // Nothing blocked and nothing posted before: no need for a comment
+        await client.upsertComment(issue.number, DASHBOARD_MARKER, renderDashboardComment(rows, { checkedAt: new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC', jobUrl: context.jobUrl }), { target: 'issue', onlyUpdate: rows.length === 0 });
+        return `${rows.length ? `${rows.length} update(s) without a PR listed` : 'nothing blocked'}${partial ? ' (re-checked branches updated)' : ''}: ${issue.url}`;
+    } catch (error) {
+        return `could not update: ${(error as Error).message.slice(0, 160)}`;
+    }
 }

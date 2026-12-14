@@ -8,17 +8,20 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { ProviderClient } from '../../providers/client';
+import { CommitStatus, ProviderClient } from '../../providers/client';
 import { analyzeImpact, readProjectAt } from '../impact/analyze';
 import { mergeBase } from '../impact/git-source';
 import { ImpactReport, applyValidationOutcome, renderImpactMarkdown, toImpactGateResult } from '../impact/impact-report';
 import { ManifestFetcher } from '../impact/manifest-diff';
 import { GitHubReleaseSource } from '../release/github-releases';
 import { renderCandidateReport } from '../reporting/markdown-renderer';
-import { GateDecision, ImpactGateResult, STATUS_CONTEXT, ValidationGateResult, decideCandidate } from '../reporting/status-policy';
+import { GateDecision, ImpactGateResult, PENDING_STATUSES, STATUS_CONTEXT, ValidationGateResult, baselineExplainsFailure, decideCandidate } from '../reporting/status-policy';
+import { BaselineValidator, CommitCheck, checkBaseline } from './baseline';
 import { CveComparison, compareTrivyReports, cveError, renderCveMarkdown } from '../security/cve-delta';
 import { TrivyScanOptions, TrivyScanResult, runTrivyScan } from '../security/trivy';
 import { logTail, validateApplication } from '../validation/run-validation';
+import { LockGraph, parseLockGraph } from '../impact/lockfile';
+import { BranchState, buildEvidencePack, needsRemediation, renderRemediationReport } from '../remediation/evidence-pack';
 import { PipelineContext, artifactUrl } from './context';
 import { Candidate, RepoWorkspace, safeName } from './workspace';
 
@@ -34,6 +37,8 @@ export interface CandidateResult {
     /** Folder under the reports directory */
     folder: string;
     statusesPosted: boolean;
+    /** remediation/ was written (BLOCKED, or a check that could not run) */
+    remediation: boolean;
 }
 
 export interface ValidateOptions {
@@ -45,6 +50,8 @@ export interface ValidateOptions {
     trivyExecutable?: string;
     /** Tests only: replaces the Trivy binary */
     scanner?: (options: TrivyScanOptions) => TrivyScanResult;
+    /** Tests only: replaces install/test/build on baseline commits */
+    baselineRunner?: (sha: string, logFile: string) => Promise<CommitCheck>;
     /** Run the application validation even when the same commit passed before */
     revalidate?: boolean;
     /** Only these branches */
@@ -73,7 +80,11 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
     const log = options.log ?? (() => {});
     workspace.sync();
     let candidates: Candidate[] = workspace.candidates();
-    if (options.only?.length) candidates = candidates.filter(c => options.only!.includes(c.branch));
+    if (options.only?.length) {
+        const missing = options.only.filter(b => !candidates.some(c => c.branch === b));
+        if (missing.length) throw new Error(`Branch not found: ${missing.join(', ')}. Use the full name, for example 'renovate/axios-1.x'.`);
+        candidates = candidates.filter(c => options.only!.includes(c.branch));
+    }
     log(`${candidates.length} Renovate branch(es) to check against ${workspace.baseRef()}.`);
 
     // The reports folder belongs to this command: start clean so deleted branches leave no stale reports
@@ -81,6 +92,20 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
     fs.mkdirSync(context.reportsDir, { recursive: true });
     const trivyCache = path.join(context.workRoot, 'trivy-cache');
     let databaseReady = false;
+    const baselines = new BaselineValidator({
+        workspace,
+        cacheFile: path.join(context.workRoot, 'baseline-cache.json'),
+        logDir: path.join(context.reportsDir, '_baseline'),
+        timeoutMs: options.timeoutMs,
+        log,
+        run: options.baselineRunner
+    });
+    let baseHead: string | null = null;
+    try {
+        baseHead = workspace.git(['rev-parse', workspace.baseRef()]).trim();
+    } catch {
+        // Only used to tell a stale branch from a broken development branch
+    }
     const results: CandidateResult[] = [];
 
     for (const candidate of candidates) {
@@ -89,6 +114,15 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
         fs.rmSync(outDir, { recursive: true, force: true });
         fs.mkdirSync(outDir, { recursive: true });
         log(`\n${candidate.branch} @ ${candidate.sha.slice(0, 7)}`);
+
+        // Read the earlier result before 'pending' replaces it: a passed validation of this commit is reused
+        let previousStatuses: CommitStatus[] | null = null;
+        try {
+            previousStatuses = await client.getCommitStatuses(candidate.sha);
+        } catch {
+            // Unreadable: validate again
+        }
+        if (!context.dryRun) await postPendingStatuses(client, candidate.sha, context.buildUrl, log, previousStatuses ?? []);
 
         let baselineSha: string | null = null;
         let setupError: string | undefined;
@@ -143,16 +177,12 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
         // Gate 3: application validation (a pass of the same commit is reused)
         let validation: ValidationGateResult | null = null;
         let validationReused = false;
-        if (!options.revalidate) {
-            try {
-                const previous = (await client.getCommitStatuses(candidate.sha)).find(s => s.context === STATUS_CONTEXT.application && s.state === 'success');
-                const ran = previous ? reusableValidation(previous.description) : null;
-                if (ran) {
-                    validation = { status: 'passed', ran };
-                    validationReused = true;
-                }
-            } catch {
-                // Statuses unreadable: just validate
+        if (!options.revalidate && previousStatuses) {
+            const previous = previousStatuses.find(s => s.context === STATUS_CONTEXT.application && s.state === 'success');
+            const ran = previous ? reusableValidation(previous.description) : null;
+            if (ran) {
+                validation = { status: 'passed', ran };
+                validationReused = true;
             }
         }
         const logFile = path.join(outDir, 'validation.log');
@@ -169,12 +199,64 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
         }
         log(`   application: ${validation.status}${validation.status === 'failed' ? ` at ${validation.failedStep}` : ''}${validationReused ? ' (reused)' : ''}`);
 
-        if (impact && validation.status !== 'error') impact = applyValidationOutcome(impact, validation.status);
+        // Baseline validation: did the development branch already fail the same way?
+        if (validation.status === 'failed' && baselineSha) {
+            validation = { ...validation, baseline: await checkBaseline(baselines, baselineSha, baseHead) };
+            const b = validation.baseline!;
+            log(`   development branch at ${b.sha.slice(0, 7)}: ${b.result}${b.failedStep ? ` at ${b.failedStep}` : ''}${b.head ? `; current ${b.head.sha.slice(0, 7)}: ${b.head.result}` : ''}`);
+        }
+
+        // A failure the development branch shares says nothing about the update's APIs
+        if (impact && validation.status !== 'error' && !baselineExplainsFailure(validation)) impact = applyValidationOutcome(impact, validation.status);
         const impactGate: ImpactGateResult = impact ? toImpactGateResult(impact) : { error: impactError ?? 'unknown error', statuses: [], majorUpdate: false };
         const decision = decideCandidate(impactGate, cve, validation);
         log(`   decision: ${decision.decision}${decision.unknownReason ? ` (${decision.unknownReason})` : ''}`);
 
         const reportUrl = artifactUrl(context, `${folder}/report.md`);
+
+        // Manual remediation: an evidence pack and a how-to-fix guide for every candidate that gets no PR
+        let remediation: string | undefined;
+        if (needsRemediation(decision)) {
+            let candidateGraph: LockGraph | null = null;
+            try {
+                const project = readProjectAt(workspace.dir, candidate.sha);
+                candidateGraph = parseLockGraph(project.manager, project.manifest, project.lockText);
+            } catch {
+                // Paths to vulnerable packages are then left out
+            }
+            // For a broken or stale base: how the branch can be updated depends on its PR and authorship
+            let branchState: BranchState | undefined;
+            if (decision.baselineProblem) {
+                try {
+                    const pr = await client.findPullRequest(candidate.branch);
+                    branchState = {
+                        openPr: pr?.state === 'open' ? pr.number : null,
+                        edited: (await client.getCommitAuthorEmail(candidate.sha)) !== context.botEmail
+                    };
+                } catch {
+                    // The guide then lists every option
+                }
+            }
+            const pack = buildEvidencePack({
+                branchState,
+                branch: candidate.branch,
+                sha: candidate.sha,
+                baselineSha,
+                baseBranch: context.baseBranch,
+                decision,
+                impact,
+                cve,
+                validation,
+                validationLog: fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf-8') : '',
+                candidateGraph
+            });
+            remediation = renderRemediationReport(pack, { jobUrl: context.jobUrl });
+            const remediationDir = path.join(outDir, 'remediation');
+            fs.mkdirSync(remediationDir, { recursive: true });
+            fs.writeFileSync(path.join(remediationDir, 'evidence-pack.json'), `${JSON.stringify(pack, null, 2)}\n`);
+            fs.writeFileSync(path.join(remediationDir, 'remediation-report.md'), `# ${candidate.branch}: ${decision.decision}\n\n${remediation}`);
+        }
+
         const report = renderCandidateReport({
             branch: candidate.branch,
             sha: candidate.sha,
@@ -186,7 +268,8 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
             validationReused,
             validationLogTail: validation.status === 'failed' ? logTail(logFile) : undefined,
             reportUrl,
-            dryRun: context.dryRun
+            dryRun: context.dryRun,
+            remediation
         });
 
         let statusesPosted = false;
@@ -211,7 +294,8 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
             validation,
             validationReused,
             folder,
-            statusesPosted
+            statusesPosted,
+            remediation: !!remediation
         };
         fs.writeFileSync(path.join(outDir, 'report.md'), report);
         if (impact) {
@@ -226,6 +310,26 @@ export async function validateCandidates(options: ValidateOptions): Promise<Cand
 
     fs.writeFileSync(path.join(context.reportsDir, 'summary.json'), `${JSON.stringify(results, null, 2)}\n`);
     return results;
+}
+
+/**
+ * Marks the three checks as running on this commit, linked to the Jenkins build log. Not fatal: the final
+ * statuses replace them, and a commit left 'pending' by an interrupted run gets no PR until the next run.
+ * Checks already pending are skipped: GitLab rejects pending -> pending ('Cannot transition status').
+ */
+export async function postPendingStatuses(client: ProviderClient, sha: string, buildUrl: string | undefined, log: (message: string) => void, current: CommitStatus[] = []): Promise<boolean> {
+    const targetUrl = buildUrl ? `${buildUrl.replace(/\/?$/, '/')}console` : undefined;
+    const errors: string[] = [];
+    for (const status of PENDING_STATUSES) {
+        if (current.some(s => s.context === status.context && s.state === 'pending')) continue;
+        try {
+            await client.setCommitStatus(sha, { ...status, ...(targetUrl ? { targetUrl } : {}) });
+        } catch (error) {
+            errors.push((error as Error).message);
+        }
+    }
+    if (errors.length) log(`   could not mark ${errors.length} check(s) as running: ${errors[0]!.slice(0, 160)}`);
+    return errors.length === 0;
 }
 
 export function readResults(reportsDir: string): CandidateResult[] {
