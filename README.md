@@ -7,18 +7,37 @@ A simple Command Line Interface (CLI) built with Node.js and TypeScript.
 - Git installed
 
 ## Setup & Installation
-1. Install package:
+
+Use the package manager your project already uses: look for `yarn.lock` (Yarn) or `package-lock.json` (npm) in the project root. Running npm in a Yarn project (or the other way round) adds a second lockfile.
+
+**npm projects** (`package-lock.json`):
+
+1. Install:
    ```bash
    npm install --save-dev git+https://github.com/frontendtritronik/ruckus.git#main
    ```
-2. Update package:
+2. Update:
    ```bash
    npm update ruckus
    ```
-   If npm caches aggressively, you can force a fresh install:
+   If npm caches aggressively, force a fresh install:
    ```bash
    npm install --save-dev git+https://github.com/frontendtritronik/ruckus.git#main --force
    ```
+
+**Yarn v1 projects** (`yarn.lock`):
+
+1. Install:
+   ```bash
+   yarn add -D "github:frontendtritronik/ruckus#main"
+   ```
+   Yarn then downloads it over HTTPS. Don't use a `git+ssh://` or `git@github.com:` address: it works on laptops with an SSH key, but `yarn install` fails on the Jenkins agent, which has none.
+2. Update:
+   ```bash
+   yarn upgrade ruckus
+   ```
+
+Check `yarn.lock` after installing: the `resolved` line of `ruckus` should start with `https://`.
 
 *Note: The CLI will automatically compile itself upon installation via the `prepare` script.*
 
@@ -465,7 +484,7 @@ The three checks, each a commit status:
 |--------|----------|
 | `ruckus/dependency-impact` | The analysis could not run, or a changed API your code uses comes with a failing install/test/build (confirmed impact). A likely or potential impact, or a major update, adds the `needs-review` label but does not block. |
 | `ruckus/cve-delta` | The update adds a new HIGH or CRITICAL vulnerability (also one without a fix yet), or Trivy could not run. LOW and MEDIUM are listed for information. Vulnerabilities that already exist on the development branch never block. |
-| `ruckus/application` | `npm ci` / `yarn install --frozen-lockfile`, the `test` script or the `build` script fails. Scripts that do not exist in `package.json` are skipped; the report lists what ran. No secrets are passed to these scripts. When a branch fails, the same checks run on the development branch (see "When the development branch itself is broken"). |
+| `ruckus/application` | `npm ci` / `yarn install --frozen-lockfile` (npm or Yarn is picked per branch from its lockfile; with both lockfiles, `packageManager` in `package.json` decides, else the lockfile committed first), the `test` script or the `build` script fails. Scripts that do not exist in `package.json` are skipped; the report lists what ran. No secrets are passed to these scripts. When a branch fails, the same checks run on the development branch (see "When the development branch itself is broken"). |
 
 The result per branch:
 
@@ -555,6 +574,8 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | `[✗] Trivy ... does not match its published checksum` | The download was changed on the way, often by a proxy that rewrites downloads. It was not used. Ask IT about the proxy, or install Trivy on the agent (Step 1b). |
 | `[✗] Repo ... branch 'dev' does not exist` | The development branch was renamed or deleted. The job stops before Renovate runs, because Renovate would otherwise delete every `renovate/*` branch and close their PRs. Run `ruckus renovate automate` again. |
 | `[✗] git ... (needs 2.31 or newer)` | Update Git for Windows (or git) on the agent. |
+| `[!] SSH deps ... fetched over SSH` in Prepare | The lockfile fetches a dependency with a `git+ssh://` or `git@host:` address. The agent has no SSH key, so install fails on every branch (the branches show "development branch broken"). Re-add the dependency over HTTPS (for GitHub with Yarn: `yarn add -D "github:owner/repo#ref"`), check that the lockfile's `resolved` line starts with `https://`, and commit. |
+| `[!] Project ... Both package-lock.json and yarn.lock exist` in Prepare | Someone ran the other package manager once. Ruckus uses the lockfile that was committed first and keeps working, but Renovate updates both lockfiles. Delete the other one, or set `"packageManager"` in `package.json` (for example `"yarn@1.22.22"`). |
 | `ruckus/cve-delta` red with "Trivy ... failed" or a database error | The agent cannot download the vulnerability database. Allow outbound access to `mirror.gcr.io` / `ghcr.io`, or ask the administrator about a mirror. |
 | A commit stays on "pending" | The run was interrupted (stopped, timed out, agent restarted) before the "decide and post statuses" stage, or the results could not be posted even after retries. No PR opens while a check is pending; the next run replaces the statuses. Use `RECHECK_BRANCH` to fix it right away. |
 | `Statuses could not be posted` | The token from Step 2 cannot set commit statuses. Give it that permission. |

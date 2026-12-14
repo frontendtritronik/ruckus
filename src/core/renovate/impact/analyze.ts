@@ -3,10 +3,10 @@
  * Everything is read from git, so neither commit needs to be checked out.
  */
 import { diffLockGraphs } from './lockfile-diff';
-import { PackageManager, RootManifest, UnsupportedLockfileError, detectPackageManager, parseLockGraph } from './lockfile';
+import { PackageManager, RootManifest, UnsupportedLockfileError, bothLockfilesNote, detectPackageManager, needsLockfileChoice, parseLockGraph } from './lockfile';
 import { ManifestFetcher, PackageManifest, binNames, manifestSignals, mapLimit, repositoryUrl } from './manifest-diff';
 import { IMPORT_GREP_PATTERN, SOURCE_PATHSPECS, importReferences, scriptReferences } from './source-usage';
-import { grepAt, readFileAt } from './git-source';
+import { grepAt, readFileAt, firstCommittedLockfile } from './git-source';
 import { ImpactReport, assessDependency, impactFindings, overallStatus } from './impact-report';
 import { findSymbolUsages } from './symbol-usage';
 import { GitHubReleaseSource } from '../release/github-releases';
@@ -16,6 +16,8 @@ export interface ProjectAtCommit {
     manager: PackageManager;
     manifest: RootManifest;
     lockText: string;
+    /** Set when both lockfiles exist and one was picked */
+    note?: string;
 }
 
 export function readProjectAt(cwd: string, sha: string): ProjectAtCommit {
@@ -29,8 +31,9 @@ export function readProjectAt(cwd: string, sha: string): ProjectAtCommit {
     }
     const packageLock = readFileAt(cwd, sha, 'package-lock.json');
     const yarnLock = readFileAt(cwd, sha, 'yarn.lock');
-    const manager = detectPackageManager({ packageJson: manifest, hasPackageLock: packageLock !== null, hasYarnLock: yarnLock !== null });
-    return { manager, manifest, lockText: (manager === 'npm' ? packageLock : yarnLock)! };
+    const choice = needsLockfileChoice(manifest, packageLock !== null, yarnLock !== null);
+    const manager = detectPackageManager({ packageJson: manifest, hasPackageLock: packageLock !== null, hasYarnLock: yarnLock !== null, committedFirst: choice ? firstCommittedLockfile(cwd, sha) : null });
+    return { manager, manifest, lockText: (manager === 'npm' ? packageLock : yarnLock)!, ...(choice ? { note: bothLockfilesNote(manager) } : {}) };
 }
 
 export interface AnalyzeOptions {
@@ -126,6 +129,7 @@ export async function analyzeImpact(options: AnalyzeOptions): Promise<ImpactRepo
         schemaVersion: 1,
         generatedAt: new Date().toISOString(),
         packageManager: after.manager,
+        ...(after.note ? { packageManagerNote: after.note } : {}),
         baseline,
         candidate,
         registryChecked: fetch !== null,

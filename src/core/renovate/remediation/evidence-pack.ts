@@ -86,7 +86,17 @@ export function needsRemediation(decision: GateDecision): boolean {
     return getsNoPullRequest(decision);
 }
 
-const ERROR_LINE = /\berror\b|\bERR!|\bFAIL(ED)?\b|✗|×|✖|Cannot find|not found|Unexpected|Expected|TypeError|ReferenceError|SyntaxError|is not (a function|assignable|exported)|has no exported member|does not provide an export|Failed to resolve|Could not resolve|ELIFECYCLE|exit code [1-9]/i;
+const ERROR_LINE = /\berror\b|\bERR!|\bFAIL(ED)?\b|✗|×|✖|Cannot find|not found|Unexpected|Expected|TypeError|ReferenceError|SyntaxError|is not (a function|assignable|exported)|has no exported member|does not provide an export|Failed to resolve|Could not resolve|ELIFECYCLE|exit code [1-9]|Host key verification failed|Permission denied \(publickey|Could not read from remote repository/i;
+
+const SSH_FAILURE = /Host key verification failed|Permission denied \(publickey|ssh:\/\/|git@[\w.-]+:/;
+
+/** Install failed because a dependency is fetched over SSH: explains why and how to fix it */
+export function sshFailureHint(errorLines: string[] | undefined): string[] {
+    if (!errorLines?.some(line => SSH_FAILURE.test(line))) return [];
+    return ['**A dependency is fetched over SSH.** The Jenkins agent has no SSH key for that host, so the install fails there (it works on laptops that have one). '
+        + 'Change the dependency to an HTTPS address and commit the lockfile, for example `yarn add -D "github:owner/repo#ref"` for a GitHub repository (Yarn then downloads it over HTTPS), or an `https://` git URL. '
+        + 'The "Prepare" stage lists every such dependency.', ''];
+}
 const NOISE = /^\s*(at |npm (WARN|notice)|\[exit code)|node_modules[\\/].*\.js:\d+/;
 
 /** The lines of a validation log that explain the failure (deduplicated, capped). */
@@ -260,7 +270,7 @@ export function renderRemediationReport(pack: EvidencePack, links: RemediationLi
             `${code(pack.validation.failedStep ?? 'The validation')} fails on this branch, and ${code(base.failedStep ?? 'the same check')} fails on the development branch without this update (commit ${code(sha)}). `
             + 'So the failure is not caused by the update, and the update cannot be judged until the development branch passes again.', '',
             'Nothing has to change on this Renovate branch.', '');
-        if (base.errorLines?.length) lines.push('Error lines on the development branch:', '', '```text', ...base.errorLines.map(l => l.replace(/```/g, "'''")), '```', '');
+        if (base.errorLines?.length) lines.push('Error lines on the development branch:', '', '```text', ...base.errorLines.map(l => l.replace(/```/g, "'''")), '```', '', ...sshFailureHint(base.errorLines));
         lines.push('After the development branch is fixed, this branch still starts from the broken commit, so it has to be brought up to date:', '', ...updateBranchSteps(pack));
         lines.push(...recheck(pack, links));
         return lines.join('\n');
@@ -300,7 +310,7 @@ export function renderRemediationReport(pack: EvidencePack, links: RemediationLi
     if (pack.validation.status === 'failed') {
         lines.push(`### ${++step}. Make ${code(pack.validation.failedStep!)} pass`, '');
         if (pack.validation.errorLines.length) {
-            lines.push('Error lines from the log:', '', '```text', ...pack.validation.errorLines.map(l => l.replace(/```/g, "'''")), '```', '');
+            lines.push('Error lines from the log:', '', '```text', ...pack.validation.errorLines.map(l => l.replace(/```/g, "'''")), '```', '', ...sshFailureHint(pack.validation.errorLines));
         } else {
             lines.push('No error lines were recognised; see `validation.log` in the build artifacts.', '');
         }

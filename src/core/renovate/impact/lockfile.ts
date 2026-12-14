@@ -53,8 +53,12 @@ export function directDependencies(root: RootManifest): Map<string, { type: Depe
     return result;
 }
 
-/** Picks the package manager from the lockfiles present. */
-export function detectPackageManager(files: { packageJson: RootManifest; hasPackageLock: boolean; hasYarnLock: boolean }): PackageManager {
+/**
+ * Picks the package manager from the lockfiles present. With both lockfiles and no 'packageManager' in
+ * package.json, the one committed first wins (committedFirst, from git history): the other one is
+ * usually an accident, such as running npm once in a Yarn project.
+ */
+export function detectPackageManager(files: { packageJson: RootManifest; hasPackageLock: boolean; hasYarnLock: boolean; committedFirst?: PackageManager | null }): PackageManager {
     const { packageJson, hasPackageLock, hasYarnLock } = files;
     const declared = (packageJson.packageManager ?? '').split('@')[0];
     if (declared === 'pnpm' || (declared === 'yarn' && /^yarn@(?!1\.)/.test(packageJson.packageManager ?? ''))) {
@@ -63,11 +67,25 @@ export function detectPackageManager(files: { packageJson: RootManifest; hasPack
     if (hasPackageLock && hasYarnLock) {
         if (declared === 'yarn') return 'yarn';
         if (declared === 'npm') return 'npm';
-        throw new UnsupportedLockfileError("Both package-lock.json and yarn.lock exist. Delete the one you don't use, or set 'packageManager' in package.json.");
+        if (files.committedFirst) return files.committedFirst;
+        throw new UnsupportedLockfileError("Both package-lock.json and yarn.lock exist, and the history does not show which came first. Delete the one you don't use, or set 'packageManager' in package.json.");
     }
     if (hasYarnLock) return 'yarn';
     if (hasPackageLock) return 'npm';
     throw new UnsupportedLockfileError('No package-lock.json or yarn.lock found. Ruckus supports npm and Yarn v1 projects with a committed lockfile.');
+}
+
+/** True when both lockfiles exist and package.json does not say which manager to use */
+export function needsLockfileChoice(packageJson: RootManifest, hasPackageLock: boolean, hasYarnLock: boolean): boolean {
+    const declared = (packageJson.packageManager ?? '').split('@')[0];
+    return hasPackageLock && hasYarnLock && declared !== 'npm' && declared !== 'yarn';
+}
+
+/** Explains a choice between two lockfiles, for logs and reports */
+export function bothLockfilesNote(manager: PackageManager): string {
+    const used = manager === 'yarn' ? 'yarn.lock' : 'package-lock.json';
+    const other = manager === 'yarn' ? 'package-lock.json' : 'yarn.lock';
+    return `Both package-lock.json and yarn.lock exist; using ${manager === 'yarn' ? 'Yarn' : 'npm'} because ${used} was committed first. Delete ${other}, or set "packageManager" in package.json.`;
 }
 
 // ---------------------------------------------------------------- npm

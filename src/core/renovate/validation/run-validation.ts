@@ -12,7 +12,8 @@ import { spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ValidationGateResult } from '../reporting/status-policy';
-import { PackageManager, RootManifest, detectPackageManager } from '../impact/lockfile';
+import { PackageManager, RootManifest, bothLockfilesNote, detectPackageManager, needsLockfileChoice } from '../impact/lockfile';
+import { firstCommittedLockfile } from '../impact/git-source';
 
 /** The script 'npm init' writes; it always fails, so it does not count as a test script. */
 const NPM_DEFAULT_TEST = /^echo "Error: no test specified" && exit 1$/;
@@ -127,11 +128,11 @@ export async function validateApplication(options: { dir: string; logFile: strin
     let manager: PackageManager;
     try {
         manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf-8'));
-        manager = detectPackageManager({
-            packageJson: manifest,
-            hasPackageLock: fs.existsSync(path.join(dir, 'package-lock.json')),
-            hasYarnLock: fs.existsSync(path.join(dir, 'yarn.lock'))
-        });
+        const hasPackageLock = fs.existsSync(path.join(dir, 'package-lock.json'));
+        const hasYarnLock = fs.existsSync(path.join(dir, 'yarn.lock'));
+        const choice = needsLockfileChoice(manifest, hasPackageLock, hasYarnLock);
+        manager = detectPackageManager({ packageJson: manifest, hasPackageLock, hasYarnLock, committedFirst: choice ? firstCommittedLockfile(dir, 'HEAD') : null });
+        if (choice) fs.appendFileSync(logFile, `${bothLockfilesNote(manager)}\n`);
     } catch (error) {
         return { status: 'error', error: (error as Error).message };
     }

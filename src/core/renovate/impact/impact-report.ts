@@ -66,6 +66,8 @@ export interface ImpactReport {
     schemaVersion: 1;
     generatedAt: string;
     packageManager: PackageManager;
+    /** Both lockfiles exist: which one was used and why */
+    packageManagerNote?: string;
     baseline: { ref: string; sha: string };
     candidate: { ref: string; sha: string };
     registryChecked: boolean;
@@ -260,7 +262,7 @@ export function renderImpactMarkdown(report: ImpactReport): string {
         '',
         `- Direct dependency changes: ${report.dependencies.length}`,
         `- Transitive package changes: ${report.transitiveChanges.length}`,
-        `- Package manager: ${report.packageManager}`,
+        `- Package manager: ${report.packageManager}${report.packageManagerNote ? ` (${report.packageManagerNote})` : ''}`,
         `- Compared: \`${report.baseline.sha.slice(0, 7)}\` (baseline, ${report.baseline.ref}) → \`${report.candidate.sha.slice(0, 7)}\` (${report.candidate.ref})`,
         ...(report.validation ? [`- Application validation: ${report.validation}`] : []),
         ...(report.registryChecked ? [] : ['- Registry check: **skipped** (package metadata was not compared)']),

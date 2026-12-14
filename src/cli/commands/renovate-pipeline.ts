@@ -21,6 +21,7 @@ import { publishResults } from '../../core/renovate/pipeline/publish';
 import { RepoWorkspace, remoteBranchExists } from '../../core/renovate/pipeline/workspace';
 import { GitHubReleaseSource } from '../../core/renovate/release/github-releases';
 import { TrivyResolution, ensureTrivy } from '../../core/renovate/security/trivy-install';
+import { checkProject } from '../../core/renovate/pipeline/project-checks';
 import { githubComToken } from './renovate-analyze';
 
 export interface PipelineCliArgs extends PipelineArgs {
@@ -135,10 +136,18 @@ export async function runPrepare(args: PipelineCliArgs): Promise<number> {
                 : `branch '${context.baseBranch}' does not exist in ${context.repo}. Renovate is not started, because it would close every Renovate PR. Run 'ruckus renovate automate' again after renaming the development branch.`);
     }
 
+    // The workspace is a checkout of the development branch: warn about what would fail on every branch
+    let warnings = 0;
+    for (const project of checkProject(process.cwd())) {
+        if (project.level === 'warning') warnings++;
+        console.log(`   [${project.level === 'warning' ? '!' : 'i'}] ${project.name.padEnd(8)} ${project.detail}`);
+    }
+
     const yarn = toolVersion('yarn --version');
     console.log(`   [i] Yarn     ${yarn ? yarn : 'not installed (Yarn v1 projects use npx yarn@1.22.22)'}`);
 
-    if (ok) logger.success('Agent is ready.');
+    if (ok && warnings) logger.warning(`Agent is ready, but read the ${warnings} item(s) marked [!] above.`);
+    else if (ok) logger.success('Agent is ready.');
     else logger.error('Agent is not ready: fix the items marked [✗].');
     return ok ? 0 : 1;
 }

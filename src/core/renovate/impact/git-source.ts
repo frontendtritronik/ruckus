@@ -3,6 +3,7 @@
  * checking either out. git is run without a shell (git.exe on Windows), so refs and paths are safe.
  */
 import { execFileSync } from 'child_process';
+import type { PackageManager } from './lockfile';
 
 const run = (cwd: string, args: string[]): string =>
     execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024, windowsHide: true });
@@ -30,6 +31,26 @@ export function mergeBase(cwd: string, a: string, b: string): string {
     } catch {
         throw new Error(`'${a}' and '${b}' have no common history. Fetch both branches fully (no shallow clone) and try again.`);
     }
+}
+
+/**
+ * The lockfile that entered the history of 'rev' first ('yarn' for yarn.lock, 'npm' for package-lock.json),
+ * or null when one is missing from the history or both came in the same commit.
+ */
+export function firstCommittedLockfile(cwd: string, rev: string): PackageManager | null {
+    assertRef(rev);
+    const firstAdded = (file: string): number | null => {
+        try {
+            const times = run(cwd, ['log', '--diff-filter=A', '--format=%ct', rev, '--', file]).trim().split('\n').filter(Boolean);
+            return times.length ? Number(times.at(-1)) : null;
+        } catch {
+            return null;
+        }
+    };
+    const npm = firstAdded('package-lock.json');
+    const yarn = firstAdded('yarn.lock');
+    if (npm === null || yarn === null || npm === yarn) return null;
+    return yarn < npm ? 'yarn' : 'npm';
 }
 
 /** File content at a commit, or null when the file does not exist there. */
