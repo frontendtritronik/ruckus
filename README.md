@@ -331,7 +331,7 @@ Renovate does not open a PR as soon as it finds an update. Ruckus first checks t
 |---|-------|------|
 | 0 | Terminal | `ruckus renovate init`, then `ruckus renovate automate` (opens the PR) |
 | 1 | Jenkins | Install Node.js 24 as a tool named `nodejs24` |
-| 1b | Jenkins agent | Install Trivy (Jenkins administrator) |
+| 1b | Nothing to do | Trivy is downloaded by the job itself (optional: an administrator installs it instead) |
 | 2 | Jenkins | Add the Renovate token as a credential with ID `renovate-token-id` |
 | 2b | Jenkins | Optional (not needed on github.com): add a github.com token with ID `github-com-token-id` |
 | 3 | Jenkins | Create a Pipeline job that reads `Jenkinsfile.renovate` |
@@ -361,16 +361,18 @@ Renovate needs Node.js 24.22.3 or newer. The Jenkinsfile requests it with `tools
 
 To use another tool name, edit the `tools` line in `Jenkinsfile.renovate` (or change `JENKINS_NODEJS_TOOL` in `src/core/automate/index.ts` and run `automate` again).
 
-### Step 1b: Install Trivy on the Jenkins agent
+### Step 1b: Trivy (nothing to do)
 
-Ruckus uses [Trivy](https://trivy.dev) to find known vulnerabilities (CVEs) in your dependencies. It must be installed on the machine that runs the job; this is usually done by the Jenkins administrator, once per agent.
+Ruckus uses [Trivy](https://trivy.dev) to find known vulnerabilities (CVEs) in your dependencies. You don't have to install it: when the job's **Prepare** stage does not find `trivy` on the agent's `PATH`, it downloads Trivy 0.77.0 from the official GitHub release, checks the file against the SHA-256 checksum built into Ruckus, and keeps it in `.ruckus/trivy/0.77.0` in the job's workspace. Later runs reuse it (after checking it is unchanged). A download that does not match the checksum is never run.
 
-- **Windows agent:** download `trivy_<version>_windows-64bit.zip` from https://github.com/aquasecurity/trivy/releases, unzip `trivy.exe` into a folder such as `C:\tools\trivy`, and add that folder to the system `PATH`. Restart the Jenkins agent service so it sees the new `PATH`.
+The console shows `[✓] Trivy 0.77.0 (downloaded to .ruckus/trivy/0.77.0, checksum verified)` on the first run and `(from .ruckus/trivy/0.77.0)` after that. The download is about 50 MB and needs outbound HTTPS access to `github.com`, which the job already needs to install Ruckus. Downloads exist for Windows x64, Linux x64/ARM64 and macOS. If the agent reaches the internet through a proxy, set the node environment variables `HTTPS_PROXY` (the proxy address) and `NODE_USE_ENV_PROXY=1` (Manage Jenkins > Nodes > (agent) > Configure > Environment variables); without the second one, Node.js ignores the proxy.
+
+An installation on the agent always wins. Install Trivy yourself only when the agent cannot reach `github.com`, or the company wants to choose the Trivy version:
+
+- **Windows agent:** download `trivy_<version>_windows-64bit.zip` from https://github.com/aquasecurity/trivy/releases, check it against `trivy_<version>_checksums.txt`, unzip `trivy.exe` into a folder such as `C:\tools\trivy`, and add that folder to the `PATH` of the Jenkins service: in Jenkins under Manage Jenkins > Nodes > (agent) > Configure > Environment variables, name `PATH+TRIVY`, value `C:\tools\trivy` (no restart), or in the Windows system `PATH` (restart the agent service).
 - **Linux agent:** follow https://trivy.dev/latest/getting-started/installation/ (apt, yum or the install script).
 
-Check it from the agent's command line with `trivy --version`. The job's **Prepare** stage checks it as well (with Node.js, npm and git 2.31 or newer) and stops with a clear message when something is missing.
-
-Trivy downloads its vulnerability database (about 80 MB) on the first scan of each run and keeps it in `.ruckus/trivy-cache` in the job's workspace. The agent needs outbound access to `mirror.gcr.io` (or `ghcr.io`) for this. Only `package.json` and the lockfile are scanned; your source code does not leave the agent.
+Trivy itself downloads its vulnerability database (about 80 MB, about 1.9 GB unpacked) when it is out of date, at most once per run, and keeps it in `.ruckus/trivy-cache` in the job's workspace. The agent needs outbound access to `mirror.gcr.io` (or `ghcr.io`) for this. Only `package.json` and the lockfile are scanned; your source code does not leave the agent.
 
 ### Step 2: Add the Renovate token to Jenkins
 
@@ -447,7 +449,7 @@ Each run has five stages:
 
 | Stage | What happens |
 |-------|--------------|
-| Prepare | Installs its own copy of Ruckus (never the one in your `package.json`) and checks Node.js, npm, git and Trivy |
+| Prepare | Installs its own copy of Ruckus (never the one in your `package.json`), checks Node.js, npm and git, and downloads Trivy if the agent has none |
 | Renovate: update branches | Renovate creates and updates `renovate/*` branches. It opens no PR yet. |
 | Ruckus: check branches | `ruckus renovate validate` checks every `renovate/*` branch against the point where it left the development branch, and posts three commit statuses |
 | Renovate: open PRs | Renovate opens a PR for every branch whose statuses are all green (at most the "new PRs per run" from `init`) |
@@ -543,7 +545,8 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | No automatic builds | Run Build Now once. Also confirm the job reads the file that contains the `triggers` block. |
 | A fix you pushed to a `renovate/*` branch disappeared | The commit was made with the same email address Renovate commits as. Commit with your own identity (`git config user.email`). If you set `gitAuthor` in `ruckus.json`, it must be an address no developer uses. |
 | Renovate comments "Edited/Blocked" on an older PR | Expected once after upgrading. See "Fixing a blocked update". |
-| `[✗] Trivy not found` in Prepare | Trivy is not installed on the agent, or not on the `PATH` of the Jenkins service. See Step 1b. |
+| `[✗] Trivy not on PATH, and downloading it failed` | The agent cannot reach `github.com` (firewall or proxy). Allow it, or install Trivy on the agent (Step 1b). |
+| `[✗] Trivy ... does not match its published checksum` | The download was changed on the way, often by a proxy that rewrites downloads. It was not used. Ask IT about the proxy, or install Trivy on the agent (Step 1b). |
 | `[✗] Repo ... branch 'dev' does not exist` | The development branch was renamed or deleted. The job stops before Renovate runs, because Renovate would otherwise delete every `renovate/*` branch and close their PRs. Run `ruckus renovate automate` again. |
 | `[✗] git ... (needs 2.31 or newer)` | Update Git for Windows (or git) on the agent. |
 | `ruckus/cve-delta` red with "Trivy ... failed" or a database error | The agent cannot download the vulnerability database. Allow outbound access to `mirror.gcr.io` / `ghcr.io`, or ask the administrator about a mirror. |

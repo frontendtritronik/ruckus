@@ -1,6 +1,6 @@
 /**
  * Commands of the gated Jenkins pipeline (Ruckus Renovate v2):
- *   ruckus renovate prepare    check the agent: Node.js, git, npm, Trivy
+ *   ruckus renovate prepare    check the agent: Node.js, git, npm, Trivy (downloaded when missing)
  *   ruckus renovate validate   run the three gates on every renovate/* branch, post 'ruckus/*' statuses
  *   ruckus renovate publish    open PRs for fixed branches, label PRs, post the report comments
  *
@@ -9,6 +9,7 @@
  *                 --timeout <minutes>, --trivy <path>
  */
 import { spawnSync } from 'child_process';
+import * as path from 'path';
 import { logger } from '../../core/logger';
 import { createProviderClient } from '../../core/providers/client';
 import { RENOVATE_MIN_NODE, nodeVersionError } from '../../core/renovate';
@@ -18,7 +19,7 @@ import { CandidateResult, readResults, validateCandidates } from '../../core/ren
 import { publishResults } from '../../core/renovate/pipeline/publish';
 import { RepoWorkspace, remoteBranchExists } from '../../core/renovate/pipeline/workspace';
 import { GitHubReleaseSource } from '../../core/renovate/release/github-releases';
-import { trivyVersion } from '../../core/renovate/security/trivy';
+import { TrivyResolution, ensureTrivy } from '../../core/renovate/security/trivy-install';
 import { githubComToken } from './renovate-analyze';
 
 export interface PipelineCliArgs extends PipelineArgs {
@@ -76,7 +77,15 @@ function toolVersion(command: string): string | null {
     return result.status === 0 ? (result.stdout ?? '').trim().split(/\r?\n/)[0] ?? '' : null;
 }
 
-export function runPrepare(args: PipelineCliArgs): number {
+function describeTrivy(trivy: Extract<TrivyResolution, { ok: true }>): string {
+    const where = trivy.location ? path.relative(process.cwd(), trivy.location) || trivy.location : '';
+    if (trivy.source === 'downloaded') return `${trivy.version} (downloaded to ${where}, checksum verified)`;
+    if (trivy.source === 'cached') return `${trivy.version} (from ${where})`;
+    if (trivy.source === 'option') return `${trivy.version} (${trivy.executable})`;
+    return `${trivy.version} (on PATH)`;
+}
+
+export async function runPrepare(args: PipelineCliArgs): Promise<number> {
     console.log('\nChecking this agent for the Ruckus Renovate pipeline:');
     let ok = true;
     const row = (good: boolean, name: string, detail: string) => {
@@ -95,8 +104,8 @@ export function runPrepare(args: PipelineCliArgs): number {
     const npm = toolVersion('npm --version');
     row(!!npm, 'npm', npm ?? 'not found on PATH');
 
-    const trivy = trivyVersion(args.trivy);
-    row(!!trivy, 'Trivy', trivy ?? "not found. Ask the Jenkins administrator to install Trivy on this agent (README > Jenkins Automation for Renovate > Step 1b), or pass --trivy <path>.");
+    const trivy = await ensureTrivy({ workRoot: path.resolve(args.work ?? '.ruckus'), explicit: args.trivy, log: message => console.log(`   ${message}`) });
+    row(trivy.ok, 'Trivy', trivy.ok ? describeTrivy(trivy) : trivy.error);
 
     // In Jenkins the repository and base branch are known; locally this is skipped without settings
     let context: PipelineContext | null = null;
@@ -142,6 +151,10 @@ export async function runValidate(args: PipelineCliArgs): Promise<number> {
     const client = createProviderClient({ provider: context.provider, host: context.host, repo: context.repo, token: context.token });
     const workspace = new RepoWorkspace({ root: context.workRoot, repoUrl: context.repoUrl, provider: context.provider, token: context.token, baseBranch: context.baseBranch });
     if (context.dryRun) logger.warning('Dry run: checks run, but no statuses are posted.');
+    // Normally ready since 'prepare'; without Trivy the CVE check of every branch reports the error
+    const trivy = await ensureTrivy({ workRoot: context.workRoot, explicit: args.trivy, log: message => console.log(message) });
+    if (trivy.ok) console.log(`Trivy ${describeTrivy(trivy)}`);
+    else logger.warning(`Trivy: ${trivy.error}`);
 
     const results = await validateCandidates({
         context,
@@ -150,7 +163,7 @@ export async function runValidate(args: PipelineCliArgs): Promise<number> {
         // The project's own .npmrc (Jenkins workspace = checkout of the development branch) applies
         fetchManifest: args.registry ? npmViewFetcher({ cwd: process.cwd() }) : null,
         releaseSource: args.releaseNotes ? new GitHubReleaseSource({ token: releaseNotesToken(context) }) : null,
-        trivyExecutable: args.trivy,
+        trivyExecutable: trivy.ok ? trivy.executable : args.trivy,
         revalidate: args.revalidate,
         only: args.branches,
         timeoutMs: args.timeoutMinutes ? args.timeoutMinutes * 60_000 : undefined,

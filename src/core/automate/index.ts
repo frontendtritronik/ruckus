@@ -348,7 +348,7 @@ function groovyEscape(value: string): string {
 /**
  * The gated pipeline (Ruckus Renovate v2). Every step is a plain 'sh' step, like v1, so it runs on the
  * same agents. Order per run:
- *   Prepare         install Ruckus, check Node.js / git / npm / Trivy, probe the optional github.com token
+ *   Prepare         install Ruckus, check Node.js / git / npm, download Trivy if missing, probe the optional github.com token
  *   Renovate (1)    create and update renovate/* branches; no PRs yet (prCreation 'status-success')
  *   Check           ruckus renovate validate: impact, CVE delta, app validation -> 3 commit statuses
  *   Renovate (2)    Renovate opens PRs for branches whose statuses are all green (up to prHourlyLimit)

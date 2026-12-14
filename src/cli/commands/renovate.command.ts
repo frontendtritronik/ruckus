@@ -182,7 +182,7 @@ async function handleInit(args: string[]) {
     console.log(`   New PRs per run   : at most ${limits.prHourlyLimit} (Renovate counts this per hour)`);
     console.log(`   Jenkins schedule  : ${describeCron(cron)} (${RENOVATE_TIMEZONE})\n`);
 
-    console.log(`Next steps:
+    console.log(`Options for next steps:
   1. Run 'ruckus renovate check' to run Renovate on demand against the
      repository's development branch.
   2. Run 'ruckus renovate automate' to add a Jenkinsfile that runs Renovate
@@ -461,8 +461,8 @@ export async function handleJenkins(): Promise<void> {
         console.log('NEXT STEPS (details: README > Jenkins Automation for Renovate)\n');
         console.log('In Jenkins:');
         console.log(`  1. Manage Jenkins -> Tools -> NodeJS installations: add a tool named exactly '${JENKINS_NODEJS_TOOL}' (Node.js 24; needs the NodeJS plugin)`);
-        console.log('     The agent also needs Trivy (ask the Jenkins administrator; README > Step 1b) and git 2.31 or newer.');
-        console.log("     The first build's 'Prepare' stage checks all of them and names anything missing.");
+        console.log('     The agent also needs git 2.31 or newer. Trivy is downloaded by the job itself when the agent has none.');
+        console.log("     The first build's 'Prepare' stage checks these and names anything missing.");
         console.log(`  2. Manage Jenkins -> Credentials: add a 'Secret text' credential with the ID '${JENKINS_TOKEN_CREDENTIAL}' (your ${provider} access token)`);
         console.log('     The token must be able to push branches, set commit statuses, and open/label/comment on PRs (README > Step 2).');
         if (provider === 'github' && isGitHubDotCom(host)) {
@@ -520,7 +520,7 @@ async function printIdentityMigrationNotice(provider: string, host: string, repo
 async function handlePipeline(command: 'prepare' | 'validate' | 'publish', args: string[]): Promise<void> {
     try {
         const parsed = parsePipelineArgs(args);
-        process.exitCode = command === 'prepare' ? runPrepare(parsed)
+        process.exitCode = command === 'prepare' ? await runPrepare(parsed)
             : command === 'validate' ? await runValidate(parsed)
                 : await runPublish(parsed);
     } catch (error) {
