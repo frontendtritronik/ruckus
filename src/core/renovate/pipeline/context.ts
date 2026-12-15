@@ -20,7 +20,11 @@ export interface PipelineContext {
     botEmail: string;
     /** Ruckus' clone and scratch files */
     workRoot: string;
+    /** Trivy and its vulnerability database; the work folder in Jenkins, shared per user for 'check' */
+    toolsRoot: string;
     reportsDir: string;
+    /** Started by 'ruckus renovate check' on a developer machine, not by Jenkins */
+    local: boolean;
     dryRun: boolean;
     /** 'New PRs per run' from init: also caps the PRs Ruckus opens for fixed branches */
     prLimit?: number;
@@ -36,6 +40,10 @@ export interface PipelineArgs {
     base?: string;
     work?: string;
     reports?: string;
+    /** Folder for Trivy and its database (default: the work folder) */
+    tools?: string;
+    /** A local run ('ruckus renovate check'): statuses say so */
+    local?: boolean;
     dryRun?: boolean;
 }
 
@@ -82,7 +90,9 @@ export function resolvePipelineContext(args: PipelineArgs, env: NodeJS.ProcessEn
         token,
         botEmail: botEmailFrom(env, env.RENOVATE_CONFIG ? undefined : fromConfigSafe(fromConfig)),
         workRoot: path.resolve(cwd, args.work ?? '.ruckus'),
+        toolsRoot: path.resolve(cwd, args.tools ?? args.work ?? '.ruckus'),
         reportsDir: path.resolve(cwd, args.reports ?? 'ruckus-reports'),
+        local: args.local ?? false,
         dryRun: args.dryRun ?? false,
         prLimit: prLimitFrom(env, () => fromConfigSafeLimit(fromConfig)),
         buildUrl: env.BUILD_URL || undefined,

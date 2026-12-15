@@ -76,7 +76,7 @@ Now you can run commands like: `npm run ruckus info`
 
 ### Renovate Tools for Dependency Management
 - `ruckus renovate init` : Save the target repository, credential and Renovate settings (Jenkins schedule, maximum open branches, maximum new PRs per run) to `ruckus.json`. Nothing is pushed to the repository. Renovate always opens PRs by itself and never automerges, so neither is asked.
-- `ruckus renovate check` : Run Renovate on demand against the repository's development branch (`dev`, `develop` or `development`) using the settings from `init`. No onboarding and no files are pushed. It runs Renovate only, without the Ruckus checks, so Renovate opens PRs as soon as it finds updates. Don't run it on a repository that uses the Jenkins job: its PRs skip the checks.
+- `ruckus renovate check` : Run the Jenkins pipeline on demand on your computer: Renovate, the three Ruckus checks, and PRs only for updates that pass. `--branch renovate/<name>` re-checks one branch, `--dry-run` changes nothing. See "On-demand check" below.
 - `ruckus renovate automate` : Open a PR that adds `Jenkinsfile.renovate` (cron trigger, the same Renovate settings, and the Ruckus security checks) to the development branch
 - `ruckus renovate info` : Display Renovate-specific configuration info
 - `ruckus renovate analyze` : Dependency impact report for a Renovate branch (run it inside a clone, on the branch). See "Dependency impact report" below.
@@ -338,6 +338,45 @@ How release notes are read:
 
 Package data comes from `npm view`, so the registry and credentials in your `.npmrc` apply. Options: `--no-registry` skips the registry, `--no-release-notes` skips GitHub, `--json` prints the JSON report (which also contains `impactFindings` in the format of the specification).
 
+## On-demand check
+
+`ruckus renovate check` runs the same pipeline as the Jenkins job, right now, on your computer. Use it when you don't want to wait for the schedule, for example right after pushing a fix to a blocked branch.
+
+```bash
+npx ruckus renovate check                                # every Renovate branch, like a scheduled Jenkins build
+npx ruckus renovate check --branch renovate/axios-1.x    # one branch, like RECHECK_BRANCH
+npx ruckus renovate check --dry-run                      # everything runs, nothing is pushed or posted (DRY_RUN)
+```
+
+It needs only what `ruckus renovate init` saved (repository and token) and Node.js 24.22.3 or newer. Ruckus downloads Trivy itself (checksum verified), and, for Yarn projects, uses `npx yarn@1.22.22` when your computer has no Yarn. Your own checkout can be on any branch: Ruckus works in its own clone.
+
+The stages, in the same order as the Jenkins job:
+
+| Stage | What happens |
+|-------|--------------|
+| Prepare | Checks Node.js, git and npm, finds or downloads Trivy, confirms the development branch exists, and shows the project warnings (`[!]`) |
+| Renovate: update branches | Renovate creates and updates `renovate/*` branches, without opening PRs. Skipped with `--branch`. |
+| Ruckus: checks | Dependency impact, vulnerabilities, install/test/build on every branch (or only the `--branch`), then the three commit statuses |
+| Renovate: open PRs | Renovate opens a PR for every branch whose statuses are all green |
+| Ruckus: publish | Report comments and labels, PRs for branches you fixed, the Dependency Dashboard comment |
+
+A failing stage stops the run, as in Jenkins. Renovate's output is shortened on screen; the full logs are written next to the reports.
+
+**Where the files go.** Nothing is written into your project. Ruckus' clone of the repository, the reports and fix guides, and the Renovate logs go to a per-user cache folder, printed at the end of every run:
+
+- Windows: `%LOCALAPPDATA%\ruckus`
+- macOS: `~/Library/Caches/ruckus`
+- Linux: `~/.cache/ruckus` (or `$XDG_CACHE_HOME/ruckus`)
+
+Trivy and its vulnerability database (about 1.9 GB unpacked) are stored there once and shared by all your projects. Set `RUCKUS_CACHE_DIR` to use another folder.
+
+**How it differs from a Jenkins run:**
+
+- Install, test and build run on your computer, not on the Jenkins agent, so results can differ (another operating system, your SSH keys, your `.npmrc`). Statuses posted by `check` end in "(checked locally)". Jenkins never reuses a local pass: its next run installs, tests and builds those commits on the agent, and its statuses replace the local ones.
+- There is no Jenkins build page, so statuses and Dashboard rows have no report link until the next Jenkins run. The fix guides of this run are in the reports folder printed at the end.
+- If another run (usually the Jenkins job) marked checks as running in the last 30 minutes, `check` stops before changing anything: two runs at once would post conflicting statuses. Wait for it to finish. If no other run is active (for example you stopped a `check` with Ctrl+C), run again with `--force`. A `--dry-run` never stops for this.
+- It can take a while: every branch is installed, tested and built. Commits that already passed in Jenkins (or in an earlier `check`) are not built again.
+
 ## Jenkins Automation for Renovate
 
 `ruckus renovate automate` opens a pull request that adds `Jenkinsfile.renovate` to your development branch. The file contains everything Jenkins needs: the cron trigger you chose in `init`, the Node.js 24 tool, the Renovate settings and the Ruckus checks. Nothing is committed to `main`, and no `renovate.json` is needed. If the repository's default branch has a Renovate config file, delete it: its settings override the Jenkinsfile's, and a `prCreation` setting in it (Ruckus v1 wrote one) lets Renovate open PRs without waiting for the checks.
@@ -569,7 +608,7 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | `HTTP Basic: Access denied` on the Repository URL field | Private repository without a clone credential. See "Clone credential for private repositories". |
 | 401/403 from the provider | The token is expired or lacks scopes. Update the credential (Step 2). |
 | PRs target `main` | A Renovate config file on the default branch can override the target branch. Delete the file (or at least its `baseBranches` / `baseBranchPatterns` entry). |
-| PRs open without waiting for the three `ruckus/*` statuses | A Renovate config file on the default branch sets `prCreation` (Ruckus v1's `renovate.json` does), or someone ran `ruckus renovate check`. Delete the file; use the Jenkins job instead of `check`. |
+| PRs open without waiting for the three `ruckus/*` statuses | A Renovate config file on the default branch sets `prCreation` (Ruckus v1's `renovate.json` does), or an older Ruckus (before the gated `check`) ran `ruckus renovate check`. Delete the file and update Ruckus. |
 | No automatic builds | Run Build Now once. Also confirm the job reads the file that contains the `triggers` block. |
 | A fix you pushed to a `renovate/*` branch disappeared | The commit was made with the same email address Renovate commits as. Commit with your own identity (`git config user.email`). If you set `gitAuthor` in `ruckus.json`, it must be an address no developer uses. |
 | Renovate comments "Edited/Blocked" on an older PR | Expected once after upgrading. See "Fixing a blocked update". |
@@ -583,6 +622,8 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | A commit stays on "pending" | The run was interrupted (stopped, timed out, agent restarted) before the "decide and post statuses" stage, or the results could not be posted even after retries. No PR opens while a check is pending; the next run replaces the statuses. Use `RECHECK_BRANCH` to fix it right away. |
 | `Statuses could not be posted` | The token from Step 2 cannot set commit statuses. Give it that permission. |
 | A branch is green but no PR opened | The "new PRs per run" limit from `init` was reached; the next run opens more. Also check that no other required status on that commit is pending. |
+| `check` stops with "Another run ... is checking these branches right now" | The Jenkins job (or another `check`) marked checks as running less than 30 minutes ago. Wait until it finishes. If you stopped a run yourself and nothing else is running, add `--force`. |
+| Statuses end in "(checked locally)" | They were posted by `ruckus renovate check`. The next Jenkins run checks those commits again on the agent and replaces them. |
 | `Branch not found` with `RECHECK_BRANCH` | Use the full branch name, for example `renovate/axios-1.x`, as shown on the Dashboard. |
 | The Dashboard comment still lists a branch you fixed | It is updated when that branch is checked again: re-check it with `RECHECK_BRANCH`, or wait for the next run. |
 | Every update says "development branch broken" | The development branch fails its own install, test or build. Run `npm ci` and the `test` / `build` scripts on it locally (the error lines are in the guide), fix it, then update the branches as described in "When the development branch itself is broken". |

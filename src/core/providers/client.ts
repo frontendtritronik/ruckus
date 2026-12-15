@@ -14,6 +14,8 @@ export interface CommitStatus {
     context: string;
     state: CommitState;
     description: string;
+    /** When the provider last changed it (ISO 8601), when it says */
+    updatedAt?: string;
 }
 
 export interface BranchInfo {
@@ -200,13 +202,13 @@ export function createProviderClient(options: {
         async getCommitStatuses(sha) {
             if (provider === 'gitlab') {
                 const raw = await paged<any>(`${project}/repository/commits/${sha}/statuses`);
-                return raw.map(s => ({ context: s.name, state: fromProviderState(s.status), description: s.description ?? '' }));
+                return raw.map(s => ({ context: s.name, state: fromProviderState(s.status), description: s.description ?? '', updatedAt: s.finished_at ?? s.started_at ?? s.created_at ?? undefined }));
             }
             // Newest first; keep only the latest status per context
             const raw = await paged<any>(`${repoPath}/commits/${sha}/statuses`);
             const latest = new Map<string, CommitStatus>();
             for (const s of raw) {
-                if (!latest.has(s.context)) latest.set(s.context, { context: s.context, state: fromProviderState(s.state ?? s.status), description: s.description ?? '' });
+                if (!latest.has(s.context)) latest.set(s.context, { context: s.context, state: fromProviderState(s.state ?? s.status), description: s.description ?? '', updatedAt: s.updated_at ?? s.created_at ?? undefined });
             }
             return [...latest.values()];
         },

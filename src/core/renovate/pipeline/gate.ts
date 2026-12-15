@@ -16,7 +16,7 @@ import { ImpactReport, applyValidationOutcome, renderImpactMarkdown, toImpactGat
 import { ManifestFetcher } from '../impact/manifest-diff';
 import { GitHubReleaseSource } from '../release/github-releases';
 import { renderCandidateReport } from '../reporting/markdown-renderer';
-import { GateDecision, ImpactGateResult, PENDING_STATUSES, STATUS_CONTEXT, ValidationGateResult, baselineExplainsFailure, decideCandidate } from '../reporting/status-policy';
+import { GateDecision, ImpactGateResult, PENDING_STATUSES, STATUS_CONTEXT, ValidationGateResult, baselineExplainsFailure, decideCandidate, LOCAL_STATUS_MARK, markLocal } from '../reporting/status-policy';
 import { BaselineValidator, CommitCheck, checkBaseline } from './baseline';
 import { CveComparison, compareTrivyReports, cveError, renderCveMarkdown } from '../security/cve-delta';
 import { TrivyScanOptions, TrivyScanResult, runTrivyScan } from '../security/trivy';
@@ -61,9 +61,14 @@ export interface ValidateOptions {
     log?: (message: string) => void;
 }
 
-/** 'Passed: npm ci, npm run test' -> ['npm ci', 'npm run test'] */
-export function reusableValidation(description: string): string[] | null {
-    const match = description.match(/^Passed: (.*)$/);
+/**
+ * 'Passed: npm ci, npm run test' -> ['npm ci', 'npm run test']. A pass from a local 'check' is reused only by
+ * another local run: Jenkins runs install/test/build itself, so its agent's result replaces the laptop's.
+ */
+export function reusableValidation(description: string, acceptLocal = false): string[] | null {
+    const local = description.endsWith(LOCAL_STATUS_MARK);
+    if (local && !acceptLocal) return null;
+    const match = (local ? description.slice(0, -LOCAL_STATUS_MARK.length) : description).match(/^Passed: (.*)$/);
     if (!match) return null;
     return match[1] === 'install only' ? [] : match[1]!.split(', ').map(s => s.trim()).filter(Boolean);
 }
@@ -181,7 +186,7 @@ async function impactStep(options: ValidateOptions): Promise<void> {
         } catch {
             // Unreadable: validate again
         }
-        if (!context.dryRun) await postPendingStatuses(client, candidate.sha, context.buildUrl, log, previousStatuses ?? []);
+        if (!context.dryRun) await postPendingStatuses(client, candidate.sha, context.buildUrl, log, previousStatuses ?? [], context.local);
 
         const entry: CandidateState = { branch: candidate.branch, sha: candidate.sha, folder, baselineSha: null, previousStatuses };
         try {
@@ -216,7 +221,7 @@ async function impactStep(options: ValidateOptions): Promise<void> {
 async function cveStep(state: RunState, options: ValidateOptions): Promise<void> {
     const { context, workspace } = options;
     const log = options.log ?? (() => {});
-    const trivyCache = path.join(context.workRoot, 'trivy-cache');
+    const trivyCache = path.join(context.toolsRoot, 'trivy-cache');
     let databaseReady = false;
     log('New vulnerabilities (HIGH/CRITICAL block):');
     for (const entry of state.candidates) {
@@ -264,7 +269,7 @@ async function applicationStep(state: RunState, options: ValidateOptions): Promi
         let validationReused = false;
         if (!options.revalidate && entry.previousStatuses) {
             const previous = entry.previousStatuses.find(s => s.context === STATUS_CONTEXT.application && s.state === 'success');
-            const ran = previous ? reusableValidation(previous.description) : null;
+            const ran = previous ? reusableValidation(previous.description, context.local) : null;
             if (ran) {
                 validation = { status: 'passed', ran };
                 validationReused = true;
@@ -386,7 +391,7 @@ async function decideStep(state: RunState, options: ValidateOptions): Promise<Ca
         if (!context.dryRun) {
             try {
                 for (const status of decision.statuses) {
-                    await client.setCommitStatus(entry.sha, { ...status, targetUrl: reportUrl });
+                    await client.setCommitStatus(entry.sha, { ...status, description: markLocal(status.description, context.local), targetUrl: reportUrl });
                 }
                 statusesPosted = true;
             } catch (error) {
@@ -427,13 +432,13 @@ async function decideStep(state: RunState, options: ValidateOptions): Promise<Ca
  * statuses replace them, and a commit left 'pending' by an interrupted run gets no PR until the next run.
  * Checks already pending are skipped: GitLab rejects pending -> pending ('Cannot transition status').
  */
-export async function postPendingStatuses(client: ProviderClient, sha: string, buildUrl: string | undefined, log: (message: string) => void, current: CommitStatus[] = []): Promise<boolean> {
+export async function postPendingStatuses(client: ProviderClient, sha: string, buildUrl: string | undefined, log: (message: string) => void, current: CommitStatus[] = [], local = false): Promise<boolean> {
     const targetUrl = buildUrl ? `${buildUrl.replace(/\/?$/, '/')}console` : undefined;
     const errors: string[] = [];
     for (const status of PENDING_STATUSES) {
         if (current.some(s => s.context === status.context && s.state === 'pending')) continue;
         try {
-            await client.setCommitStatus(sha, { ...status, ...(targetUrl ? { targetUrl } : {}) });
+            await client.setCommitStatus(sha, { ...status, description: markLocal(status.description, local), ...(targetUrl ? { targetUrl } : {}) });
         } catch (error) {
             errors.push((error as Error).message);
         }
