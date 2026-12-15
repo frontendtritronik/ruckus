@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { logger } from '../../core/logger';
 import { handleError } from '../../core/errors';
-import { DEFAULT_RULES, RuleResult, scanDirectory } from '../../core/convention';
+import { DEFAULT_RULES, RuleResult, resolveRules, scanDirectory } from '../../core/convention';
 
 // --- Main Command Entry ---
 export function runConventionCheckCommand(args: string[]): void {
@@ -30,7 +30,13 @@ export function runConventionCheckCommand(args: string[]): void {
     if (fs.existsSync(configPath)) {
         try {
             const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-            if (config.rules) rulesConfig = { ...rulesConfig, ...config.rules };
+            const resolved = resolveRules(config?.rules);
+            rulesConfig = resolved.rules;
+            if (!isJson) {
+                for (const { rule, value } of resolved.invalid) {
+                    logger.warning(`Invalid severity ${JSON.stringify(value)} for rule '${rule}' in ruckus.json. Ignored.`);
+                }
+            }
         } catch {
             if (!isJson) {
                 logger.warning('Failed to parse ruckus.json rules. Using default strict rules.');

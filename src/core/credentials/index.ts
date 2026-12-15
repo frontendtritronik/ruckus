@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
+import { apiBaseUrl, isSupportedProvider } from '../providers/api-base';
 
 const CREDENTIALS_DIR = path.join(os.homedir(), '.ruckus');
 const CREDENTIALS_FILE = path.join(CREDENTIALS_DIR, 'credentials.enc');
@@ -96,19 +97,17 @@ export async function validateToken(provider: string, token: string, host: strin
         let url = '';
         let headers: Record<string, string> = { 'Authorization': `Bearer ${token}` };
 
+        if (!isSupportedProvider(provider)) return false;
+
+        // The host comes from the repository URL, so self-hosted GitLab/Gitea and GitHub Enterprise work too
+        const defaultHost = provider === 'github' ? 'github.com' : provider === 'gitlab' ? 'gitlab.com' : '';
+        const apiHost = host || defaultHost;
+        if (!apiHost) return false;
+        url = `${apiBaseUrl(provider, apiHost)}/user`;
+
         if (provider === 'github') {
-            url = 'https://api.github.com/user';
             headers['Accept'] = 'application/vnd.github.v3+json';
             headers['User-Agent'] = 'ruckus-cli';
-        } else if (provider === 'gitea') {
-            // Gunakan host dari repo URL untuk Gitea API
-            url = `https://${host}/api/v1/user`; 
-        } else if (provider === 'gitlab') {
-            // Gunakan host custom jika ada (untuk self-hosted), default ke gitlab.com
-            const gitlabHost = host || 'gitlab.com';
-            url = `https://${gitlabHost}/api/v4/user`;
-        } else {
-            return false;
         }
 
         const response = await fetch(url, { headers });

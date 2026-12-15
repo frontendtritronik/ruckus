@@ -2,6 +2,7 @@ import type {
   AsyncFlowModel,
   ComponentModel,
   ConditionModel,
+  ElementModel,
   PropModel,
   PropShapeField,
 } from '../model/component-model.js';
@@ -17,6 +18,7 @@ import type {
   TestScenarioModel,
   UserActionModel,
 } from '../model/test-model.js';
+import { rebaseModuleSpecifier } from '../renderer/import-path.js';
 
 export interface IntermediateScenarioPlanResult {
   testFileModel: TestFileModel | null;
@@ -25,7 +27,8 @@ export interface IntermediateScenarioPlanResult {
 
 export function planIntermediateScenarios(
   component: ComponentModel,
-  componentImportPath: string
+  componentImportPath: string,
+  testFilePath?: string
 ): IntermediateScenarioPlanResult {
   const diagnostics: Diagnostic[] = [...component.diagnostics];
 
@@ -37,30 +40,15 @@ export function planIntermediateScenarios(
     };
   }
 
-  const moduleMocks = buildModuleMocks(component);
+  const moduleMocks = buildModuleMocks(component, testFilePath);
   const imports = buildFileImports(component, componentImportPath, moduleMocks);
   const setup: SetupModel[] =
     moduleMocks.length > 0 ? [{ statement: 'vi.clearAllMocks();' }] : [];
 
   const scenarios: TestScenarioModel[] = [];
 
-  // 1. render-value: required displayed props (primitives, unions, object fields)
-  addDisplayedPropScenarios(component, scenarios);
-
-  // 2. conditional-and & ternary-branch: && and ? : branches
-  addConditionalScenarios(component, scenarios);
-
-  // 3. list-map: .map() array rendering
-  addListRenderScenarios(component, scenarios);
-
-  // 4. form-interaction: typing into controls & submitting forms
-  addFormInteractionScenarios(component, scenarios);
-
-  // 5. button click callbacks & boolean disabled props
-  addButtonScenarios(component, scenarios);
-
-  // 6. state-transition: local useState toggling button disabled state
-  addStateTransitionScenarios(component, scenarios);
+  // 1-6. props, conditionals, lists, forms, buttons, local state transitions
+  addIntermediateCoreScenarios(component, scenarios);
 
   // 7. mocked-dependency & async-states: loading, success, and error flows
   addAsyncFlowScenarios(component, moduleMocks, scenarios);
@@ -92,6 +80,28 @@ export function planIntermediateScenarios(
   };
 }
 
+/**
+ * Scenario strategies shared by Intermediate and Advanced (Advanced composes these with its
+ * hook/provider scenarios). Order is part of the generated-output contract.
+ */
+export function addIntermediateCoreScenarios(
+  component: ComponentModel,
+  scenarios: TestScenarioModel[]
+): void {
+  // 1. render-value: required displayed props (primitives, unions, object fields)
+  addDisplayedPropScenarios(component, scenarios);
+  // 2. conditional-and & ternary-branch: && and ? : branches
+  addConditionalScenarios(component, scenarios);
+  // 3. list-map: .map() array rendering
+  addListRenderScenarios(component, scenarios);
+  // 4. form-interaction: typing into controls & submitting forms
+  addFormInteractionScenarios(component, scenarios);
+  // 5. button click callbacks & boolean disabled props
+  addButtonScenarios(component, scenarios);
+  // 6. state-transition: local useState toggling button disabled state
+  addStateTransitionScenarios(component, scenarios);
+}
+
 function buildFileImports(
   component: ComponentModel,
   componentImportPath: string,
@@ -113,7 +123,7 @@ function buildFileImports(
   return imports;
 }
 
-function buildModuleMocks(component: ComponentModel): ModuleMockModel[] {
+function buildModuleMocks(component: ComponentModel, testFilePath?: string): ModuleMockModel[] {
   const asyncDeps = new Set(
     component.asyncFlows
       .map((flow) => flow.sourceDependency)
@@ -123,7 +133,10 @@ function buildModuleMocks(component: ComponentModel): ModuleMockModel[] {
   return component.dependencies
     .filter((dep) => dep.specifiers.length > 0)
     .map((dep) => ({
-      modulePath: dep.source,
+      // vi.mock resolves relative to the test file, which may live elsewhere (--output)
+      modulePath: testFilePath
+        ? rebaseModuleSpecifier(dep.source, component.sourcePath, testFilePath)
+        : dep.source,
       namedExports: dep.specifiers.map((specifier) => ({
         name: specifier,
         kind: asyncDeps.has(specifier)
@@ -142,8 +155,10 @@ function addDisplayedPropScenarios(
   const propByName = new Map(component.props.map((p) => [p.name, p]));
   const seenTargets = new Set<string>();
 
+  const baseline = buildRequiredPropsAndArrangement(component.props);
   for (const el of component.elements) {
     if (!el.boundProp) continue;
+    if (!isRenderedWith(el.visibleWhen, component, baseline.props)) continue;
 
     // Direct prop binding (e.g. boundProp === 'title')
     if (propByName.has(el.boundProp)) {
@@ -344,11 +359,17 @@ function addFormInteractionScenarios(
   component: ComponentModel,
   scenarios: TestScenarioModel[]
 ): void {
+  const baseline = buildRequiredPropsAndArrangement(component.props);
+  const rendered = (visibleWhen?: string) =>
+    isRenderedWith(visibleWhen, component, baseline.props);
+
   const formControls = component.elements.filter(
-    (el) => el.role === 'textbox' || el.role === 'combobox' || el.role === 'checkbox'
+    (el) =>
+      (el.role === 'textbox' || el.role === 'combobox' || el.role === 'checkbox') &&
+      rendered(el.visibleWhen)
   );
   const submitInteraction = component.interactions.find(
-    (i) => i.event === 'onSubmit' && i.handlerProp
+    (i) => i.event === 'onSubmit' && i.handlerProp && rendered(i.visibleWhen)
   );
 
   if (!submitInteraction?.handlerProp) return;
@@ -381,17 +402,11 @@ function addFormInteractionScenarios(
     }
   }
 
-  const submitButton = component.elements.find((el) => el.role === 'button');
-  if (submitButton) {
-    const buttonName = submitButton.textContent ?? submitButton.labelText ?? 'Submit';
-    actions.push({
-      kind: 'click',
-      targetQuery: buttonName,
-      queryBy: 'role',
-    });
-  }
-
-  if (actions.length === 0) return;
+  // The submit control must be visible and have an accessible name we can query
+  const submitButton = findSubmitButton(component, rendered);
+  const submitName = submitButton?.textContent ?? submitButton?.labelText;
+  if (!submitButton || !submitName) return;
+  actions.push({ kind: 'click', targetQuery: submitName, queryBy: 'role' });
 
   const overrides: Record<string, GeneratedPropValue> = {};
   if (submitButton?.disabledProp) {
@@ -427,7 +442,14 @@ function addButtonScenarios(
       interaction.elementText ?? matchingButton?.textContent ?? matchingButton?.labelText;
     if (!buttonName || !interaction.handlerProp) continue;
 
+    // Always pass the callback under test (optional callbacks would otherwise be omitted)
+    const handlerMeta = component.props.find((p) => p.name === interaction.handlerProp);
     const overrides: Record<string, GeneratedPropValue> = {};
+    if (handlerMeta?.kind === 'function') {
+      overrides[handlerMeta.name] = buildDefaultPropValue(handlerMeta, 1);
+    }
+    const provided = buildRequiredPropsAndArrangement(component.props, overrides).props;
+    if (!isRenderedWith(interaction.visibleWhen, component, provided)) continue;
     if (matchingButton?.disabledProp) {
       overrides[matchingButton.disabledProp] = {
         name: matchingButton.disabledProp,
@@ -445,8 +467,10 @@ function addButtonScenarios(
     });
   }
 
+  const baselineProps = buildRequiredPropsAndArrangement(component.props).props;
   for (const button of buttons) {
     if (!button.disabledProp) continue;
+    if (!isRenderedWith(button.visibleWhen, component, baselineProps)) continue;
     const buttonName = button.textContent ?? button.labelText;
     if (!buttonName) continue;
 
@@ -470,8 +494,11 @@ function addStateTransitionScenarios(
 ): void {
   if (component.state.length === 0) return;
 
+  const baselineProps = buildRequiredPropsAndArrangement(component.props).props;
+  const rendered = (visibleWhen?: string) =>
+    isRenderedWith(visibleWhen, component, baselineProps);
   const statefulDisabledButton = component.elements.find(
-    (el) => el.role === 'button' && el.disabledState
+    (el) => el.role === 'button' && el.disabledState && rendered(el.visibleWhen)
   );
   if (!statefulDisabledButton) return;
 
@@ -483,7 +510,8 @@ function addStateTransitionScenarios(
     (i) =>
       i.event === 'onClick' &&
       i.elementText &&
-      i.elementText !== targetName
+      i.elementText !== targetName &&
+      rendered(i.visibleWhen)
   );
 
   // 2. Fallback to a non-submit button element
@@ -493,7 +521,8 @@ function addStateTransitionScenarios(
       el !== statefulDisabledButton &&
       !el.disabledState &&
       el.inputType !== 'submit' &&
-      (el.textContent || el.labelText)
+      (el.textContent || el.labelText) &&
+      rendered(el.visibleWhen)
   );
 
   const triggerName =
@@ -524,7 +553,7 @@ function addStateTransitionScenarios(
   }
 }
 
-function addAsyncFlowScenarios(
+export function addAsyncFlowScenarios(
   component: ComponentModel,
   moduleMocks: ModuleMockModel[],
   scenarios: TestScenarioModel[]
@@ -535,8 +564,9 @@ function addAsyncFlowScenarios(
   const depName = flow.sourceDependency;
   if (!depName) return;
 
-  const triggerActions = buildAsyncTriggerActions(component, flow);
   const base = buildRequiredPropsAndArrangement(component.props);
+  const triggerActions = buildAsyncTriggerActions(component, flow, base.props);
+  if (!triggerActions) return; // the triggering control cannot be reached deterministically
 
   // 1. Loading state
   if (flow.loadingText) {
@@ -595,18 +625,33 @@ function addAsyncFlowScenarios(
   }
 }
 
+/**
+ * Actions that start an async flow: the control whose handler is the flow's handler.
+ * Returns undefined when that control is not rendered by default, has no accessible name,
+ * or starts disabled through local state.
+ */
 function buildAsyncTriggerActions(
   component: ComponentModel,
-  flow: AsyncFlowModel
-): UserActionModel[] {
-  if (flow.trigger === 'mount') {
-    return [];
-  }
+  flow: AsyncFlowModel,
+  providedProps: GeneratedPropValue[]
+): UserActionModel[] | undefined {
+  if (flow.trigger === 'mount') return [];
+
+  const rendered = (visibleWhen?: string) => isRenderedWith(visibleWhen, component, providedProps);
+  const interaction = component.interactions.find(
+    (i) =>
+      flow.handlerName !== undefined &&
+      i.handlerName === flow.handlerName &&
+      (i.event === 'onClick' || i.event === 'onSubmit')
+  );
+  if (!interaction || !rendered(interaction.visibleWhen)) return undefined;
 
   const actions: UserActionModel[] = [];
-  if (flow.trigger === 'submit') {
+  let button: ElementModel | undefined;
+
+  if (interaction.event === 'onSubmit') {
     for (const control of component.elements) {
-      if (control.role !== 'textbox') continue;
+      if (control.role !== 'textbox' || !rendered(control.visibleWhen)) continue;
       const queryTarget = control.labelText ?? control.placeholder;
       if (!queryTarget) continue;
       actions.push({
@@ -616,22 +661,56 @@ function buildAsyncTriggerActions(
         value: control.inputType === 'email' ? 'user@example.com' : `Test ${queryTarget}`,
       });
     }
+    button = findSubmitButton(component, rendered);
+  } else {
+    button = component.elements.find(
+      (el) =>
+        el.role === 'button' && el.textContent === interaction.elementText && rendered(el.visibleWhen)
+    );
   }
 
-  const button = component.elements.find((el) => el.role === 'button');
-  if (button) {
-    const buttonName = button.textContent ?? button.labelText ?? 'Submit';
-    actions.push({
-      kind: 'click',
-      targetQuery: buttonName,
-      queryBy: 'role',
-    });
-  }
+  const buttonName = button?.textContent ?? button?.labelText;
+  if (!button || !buttonName) return undefined;
+  if (button.disabledState && startsTrue(component, button.disabledState)) return undefined;
 
+  actions.push({ kind: 'click', targetQuery: buttonName, queryBy: 'role' });
   return actions;
 }
 
-function buildRequiredPropsAndArrangement(
+/** A submit-type button, or the only rendered button of the component. */
+function findSubmitButton(
+  component: ComponentModel,
+  rendered: (visibleWhen?: string) => boolean
+): ElementModel | undefined {
+  const buttons = component.elements.filter(
+    (el) => el.role === 'button' && rendered(el.visibleWhen)
+  );
+  return (
+    buttons.find((b) => b.inputType === 'submit') ?? (buttons.length === 1 ? buttons[0] : undefined)
+  );
+}
+
+function startsTrue(component: ComponentModel, stateName: string): boolean {
+  return component.state.find((st) => st.name === stateName)?.initialValueExpression === 'true';
+}
+
+/**
+ * Whether an element rendered under `visibleWhen` is on screen for the given props.
+ * Unconditional elements always are; elements behind a bare prop condition are when that
+ * prop is passed a truthy value; anything depending on state, hooks or lists is not assumed.
+ */
+export function isRenderedWith(
+  visibleWhen: string | undefined,
+  component: ComponentModel,
+  providedProps: GeneratedPropValue[]
+): boolean {
+  if (!visibleWhen) return true;
+  if (!component.props.some((p) => p.name === visibleWhen)) return false;
+  const value = providedProps.find((p) => p.name === visibleWhen)?.expression;
+  return value !== undefined && !['false', '""', 'undefined', 'null', '0'].includes(value);
+}
+
+export function buildRequiredPropsAndArrangement(
   allProps: PropModel[],
   overrides: Record<string, GeneratedPropValue> = {},
   omitNames?: Set<string>

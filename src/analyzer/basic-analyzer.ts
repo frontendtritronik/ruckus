@@ -1,56 +1,32 @@
 import ts from 'typescript';
-import {
-  type ComponentModel,
-  type ConditionModel,
-  type DependencyModel,
-  type ElementModel,
-  type ExportKind,
-  type InteractionModel,
-  type PropKind,
-  type PropModel,
-  type StateModel,
+import type {
+  ComponentModel,
+  ConditionModel,
+  DependencyModel,
+  ElementModel,
+  InteractionModel,
+  PropModel,
+  StateModel,
 } from '../model/component-model.js';
 import { createDiagnostic, type Diagnostic } from '../model/diagnostic.js';
+import { getJsxTagName, type ComponentFunction } from './core/ast-utils.js';
+import { locateExportedComponent } from './core/component-locator.js';
+import { classifyPropSyntax, resolvePropsTypeMembers } from './core/props.js';
+
+/**
+ * Basic policy: syntax-only analysis of presentational components. No type resolution,
+ * no state or hooks, no external modules; anything beyond headings, paragraphs, buttons,
+ * primitive/callback props and `prop && <El/>` is rejected or reported.
+ */
 
 const SUPPORTED_BASIC_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'button']);
 
 export function analyzeBasicComponent(sourceFile: ts.SourceFile): ComponentModel {
   const diagnostics: Diagnostic[] = [];
-  const dependencies: DependencyModel[] = [];
-  const typeMap = collectLocalTypeDeclarations(sourceFile);
+  const dependencies = analyzeBasicImports(sourceFile, diagnostics);
 
-  // 1. Inspect imports for unsupported external dependencies in Basic mode
-  for (const stmt of sourceFile.statements) {
-    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-      const mod = stmt.moduleSpecifier.text;
-      const isTypeOnly = Boolean(stmt.importClause?.isTypeOnly);
-      const isReact = mod === 'react' || mod === 'react/jsx-runtime';
-      const specifiers: string[] = [];
-
-      if (stmt.importClause?.namedBindings && ts.isNamedImports(stmt.importClause.namedBindings)) {
-        for (const el of stmt.importClause.namedBindings.elements) {
-          specifiers.push(el.name.text);
-        }
-      }
-
-      const supportedInBasic = isTypeOnly || isReact;
-      dependencies.push({ source: mod, specifiers, supportedInBasic });
-
-      if (!supportedInBasic) {
-        diagnostics.push(
-          createDiagnostic(
-            'error',
-            'UNSUPPORTED_DEPENDENCY_BASIC',
-            `Component imports external module "${mod}" which is unsupported in Basic mode. Try --mode intermediate or --mode advanced.`
-          )
-        );
-      }
-    }
-  }
-
-  // 2. Locate exported React functional component
-  const found = findExportedComponent(sourceFile);
-  if (!found) {
+  const component = locateExportedComponent(sourceFile, { requirePascalCase: true, includeDeferredExports: false });
+  if (!component) {
     diagnostics.push(
       createDiagnostic(
         'error',
@@ -58,44 +34,25 @@ export function analyzeBasicComponent(sourceFile: ts.SourceFile): ComponentModel
         'No exported React functional component was detected in the file.'
       )
     );
-    return {
-      name: 'UnknownComponent',
-      sourcePath: sourceFile.fileName,
-      exportKind: 'named',
-      props: [],
-      elements: [],
-      interactions: [],
-      conditions: [],
-      state: [],
-      effects: [],
-      dependencies,
-      providers: [],
-      asyncFlows: [],
-      diagnostics,
-      lists: [],
-    };
+    return emptyModel(sourceFile.fileName, dependencies, diagnostics);
   }
 
-  const { name, exportKind, params, body } = found;
+  const props = extractBasicProps(component.node, sourceFile, diagnostics);
 
-  // 3. Analyze props
-  const props = extractProps(params, typeMap, sourceFile, diagnostics);
-
-  // 4. Scan body for hooks/state/effects unsupported in Basic mode
   const state: StateModel[] = [];
   const effects: string[] = [];
+  const body = component.node.body!;
   scanForUnsupportedHooks(body, state, effects, diagnostics);
 
-  // 5. Analyze JSX elements, interactions, and simple && conditional blocks
   const elements: ElementModel[] = [];
   const interactions: InteractionModel[] = [];
   const conditions: ConditionModel[] = [];
-  analyzeJsxBody(body, sourceFile, elements, interactions, conditions, diagnostics);
+  analyzeBasicJsx(body, sourceFile, elements, interactions, conditions, diagnostics);
 
   return {
-    name,
+    name: component.name,
     sourcePath: sourceFile.fileName,
-    exportKind,
+    exportKind: component.exportKind,
     props,
     elements,
     interactions,
@@ -110,104 +67,67 @@ export function analyzeBasicComponent(sourceFile: ts.SourceFile): ComponentModel
   };
 }
 
-interface FoundComponent {
-  name: string;
-  exportKind: ExportKind;
-  params: readonly ts.ParameterDeclaration[];
-  body: ts.Node;
+function emptyModel(
+  sourcePath: string,
+  dependencies: DependencyModel[],
+  diagnostics: Diagnostic[]
+): ComponentModel {
+  return {
+    name: 'UnknownComponent',
+    sourcePath,
+    exportKind: 'named',
+    props: [],
+    elements: [],
+    interactions: [],
+    conditions: [],
+    state: [],
+    effects: [],
+    dependencies,
+    providers: [],
+    asyncFlows: [],
+    diagnostics,
+    lists: [],
+  };
 }
 
-function findExportedComponent(sourceFile: ts.SourceFile): FoundComponent | undefined {
-  let defaultExportIdentifier: string | undefined;
-  const localFunctions = new Map<string, { params: readonly ts.ParameterDeclaration[]; body: ts.Node }>();
-
+/** Basic accepts only React and type-only imports. */
+function analyzeBasicImports(sourceFile: ts.SourceFile, diagnostics: Diagnostic[]): DependencyModel[] {
+  const dependencies: DependencyModel[] = [];
   for (const stmt of sourceFile.statements) {
-    const modifiers = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
-    const hasExport = modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false;
-    const hasDefault = modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword) ?? false;
-
-    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-      localFunctions.set(stmt.name.text, { params: stmt.parameters, body: stmt.body });
-      if (hasExport && /^[A-Z]/.test(stmt.name.text)) {
-        return {
-          name: stmt.name.text,
-          exportKind: hasDefault ? 'default' : 'named',
-          params: stmt.parameters,
-          body: stmt.body,
-        };
-      }
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const mod = stmt.moduleSpecifier.text;
+    const isTypeOnly = Boolean(stmt.importClause?.isTypeOnly);
+    const isReact = mod === 'react' || mod === 'react/jsx-runtime';
+    const specifiers: string[] = [];
+    const bindings = stmt.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) specifiers.push(el.name.text);
     }
 
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (
-          ts.isIdentifier(decl.name) &&
-          decl.initializer &&
-          (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
-        ) {
-          localFunctions.set(decl.name.text, {
-            params: decl.initializer.parameters,
-            body: decl.initializer.body,
-          });
-          if (hasExport && /^[A-Z]/.test(decl.name.text)) {
-            return {
-              name: decl.name.text,
-              exportKind: 'named',
-              params: decl.initializer.parameters,
-              body: decl.initializer.body,
-            };
-          }
-        }
-      }
-    }
-
-    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
-      defaultExportIdentifier = stmt.expression.text;
+    const supportedInBasic = isTypeOnly || isReact;
+    dependencies.push({ source: mod, specifiers, supportedInBasic });
+    if (!supportedInBasic) {
+      diagnostics.push(
+        createDiagnostic(
+          'error',
+          'UNSUPPORTED_DEPENDENCY_BASIC',
+          `Component imports external module "${mod}" which is unsupported in Basic mode. Try --mode intermediate or --mode advanced.`
+        )
+      );
     }
   }
-
-  if (defaultExportIdentifier && localFunctions.has(defaultExportIdentifier)) {
-    const fn = localFunctions.get(defaultExportIdentifier)!;
-    return {
-      name: defaultExportIdentifier,
-      exportKind: 'default',
-      params: fn.params,
-      body: fn.body,
-    };
-  }
-
-  return undefined;
+  return dependencies;
 }
 
-function collectLocalTypeDeclarations(sourceFile: ts.SourceFile): Map<string, ts.TypeElement[]> {
-  const map = new Map<string, ts.TypeElement[]>();
-  for (const stmt of sourceFile.statements) {
-    if (ts.isInterfaceDeclaration(stmt)) {
-      map.set(stmt.name.text, [...stmt.members]);
-    } else if (ts.isTypeAliasDeclaration(stmt) && ts.isTypeLiteralNode(stmt.type)) {
-      map.set(stmt.name.text, [...stmt.type.members]);
-    }
-  }
-  return map;
-}
-
-function extractProps(
-  params: readonly ts.ParameterDeclaration[],
-  typeMap: Map<string, ts.TypeElement[]>,
+function extractBasicProps(
+  fnNode: ComponentFunction,
   sourceFile: ts.SourceFile,
   diagnostics: Diagnostic[]
 ): PropModel[] {
-  if (params.length === 0) return [];
-  const firstParam = params[0];
+  const firstParam = fnNode.parameters[0];
   if (!firstParam?.type) return [];
 
-  let members: readonly ts.TypeElement[] | undefined;
-  if (ts.isTypeLiteralNode(firstParam.type)) {
-    members = firstParam.type.members;
-  } else if (ts.isTypeReferenceNode(firstParam.type) && ts.isIdentifier(firstParam.type.typeName)) {
-    members = typeMap.get(firstParam.type.typeName.text);
-  }
-
+  const members = resolvePropsTypeMembers(firstParam.type, sourceFile);
   if (!members) {
     diagnostics.push(
       createDiagnostic(
@@ -223,11 +143,10 @@ function extractProps(
   for (const member of members) {
     if (!ts.isPropertySignature(member) || !member.name || !member.type) continue;
     const name = member.name.getText(sourceFile);
-    const required = !member.questionToken;
     const rawType = member.type.getText(sourceFile);
-    const kind = classifyPropType(member.type);
+    const kind = classifyPropSyntax(member.type);
 
-    if (kind === 'unsupported' || kind === 'object' || kind === 'array' || kind === 'union') {
+    if (kind !== 'primitive' && kind !== 'function') {
       diagnostics.push(
         createDiagnostic(
           'error',
@@ -236,30 +155,9 @@ function extractProps(
         )
       );
     }
-
-    props.push({ name, type: rawType, required, kind });
+    props.push({ name, type: rawType, required: !member.questionToken, kind });
   }
-
   return props;
-}
-
-function classifyPropType(typeNode: ts.TypeNode): PropKind {
-  switch (typeNode.kind) {
-    case ts.SyntaxKind.StringKeyword:
-    case ts.SyntaxKind.NumberKeyword:
-    case ts.SyntaxKind.BooleanKeyword:
-      return 'primitive';
-    case ts.SyntaxKind.FunctionType:
-      return 'function';
-    case ts.SyntaxKind.ArrayType:
-      return 'array';
-    case ts.SyntaxKind.TypeLiteral:
-      return 'object';
-    case ts.SyntaxKind.UnionType:
-      return 'union';
-    default:
-      return 'unsupported';
-  }
 }
 
 function scanForUnsupportedHooks(
@@ -268,16 +166,11 @@ function scanForUnsupportedHooks(
   effects: string[],
   diagnostics: Diagnostic[]
 ): void {
-  function visit(current: ts.Node) {
+  const visit = (current: ts.Node): void => {
     if (ts.isCallExpression(current) && ts.isIdentifier(current.expression)) {
       const callee = current.expression.text;
       if (callee === 'useState' || callee === 'useReducer') {
-        state.push({
-          name: callee,
-          setterName: '',
-          initialValueExpression: 'unknown',
-          inferredType: 'unknown',
-        });
+        state.push({ name: callee, setterName: '', initialValueExpression: 'unknown', inferredType: 'unknown' });
         diagnostics.push(
           createDiagnostic(
             'error',
@@ -305,11 +198,11 @@ function scanForUnsupportedHooks(
       }
     }
     ts.forEachChild(current, visit);
-  }
+  };
   visit(node);
 }
 
-function analyzeJsxBody(
+function analyzeBasicJsx(
   body: ts.Node,
   sourceFile: ts.SourceFile,
   elements: ElementModel[],
@@ -317,27 +210,25 @@ function analyzeJsxBody(
   conditions: ConditionModel[],
   diagnostics: Diagnostic[]
 ): void {
-  function visit(node: ts.Node) {
-    // Detect simple {condition && <Element>...</Element>} expressions
+  const visit = (node: ts.Node): void => {
+    // {flag && <Element>...</Element>}
     if (
       ts.isJsxExpression(node) &&
       node.expression &&
       ts.isBinaryExpression(node.expression) &&
       node.expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
     ) {
-      const left = node.expression.left;
-      const right = node.expression.right;
+      const { left, right } = node.expression;
       if (ts.isIdentifier(left) && (ts.isJsxElement(right) || ts.isJsxSelfClosingElement(right))) {
-        const tag = getJsxTagName(right);
-        const childInfo = extractJsxChildrenInfo(right, sourceFile);
+        const childInfo = basicChildrenInfo(right, sourceFile);
         conditions.push({
           kind: 'logical-and',
           conditionProp: left.text,
-          renderedTag: tag,
+          renderedTag: getJsxTagName(right),
           renderedText: childInfo.staticText,
           boundProp: childInfo.boundProp,
         });
-        return; // Handled as conditional element
+        return;
       }
     }
 
@@ -353,33 +244,28 @@ function analyzeJsxBody(
         );
       }
 
-      const attrs = getJsxAttributes(node);
-      const childInfo = extractJsxChildrenInfo(node, sourceFile);
+      const attrs = ts.isJsxElement(node) ? node.openingElement.attributes.properties : node.attributes.properties;
+      const childInfo = basicChildrenInfo(node, sourceFile);
       const role = tag.startsWith('h') ? 'heading' : tag === 'button' ? 'button' : tag === 'p' ? 'paragraph' : undefined;
 
       let disabledProp: string | undefined;
       let hasDisabledAttr = false;
-
       for (const attr of attrs) {
         if (!ts.isJsxAttribute(attr) || !ts.isIdentifier(attr.name)) continue;
-        const attrName = attr.name.text;
+        const value =
+          attr.initializer && ts.isJsxExpression(attr.initializer) ? attr.initializer.expression : undefined;
 
-        if (attrName === 'disabled') {
+        if (attr.name.text === 'disabled') {
           hasDisabledAttr = true;
-          if (attr.initializer && ts.isJsxExpression(attr.initializer) && attr.initializer.expression && ts.isIdentifier(attr.initializer.expression)) {
-            disabledProp = attr.initializer.expression.text;
-          }
+          if (value && ts.isIdentifier(value)) disabledProp = value.text;
         }
-
-        if (attrName === 'onClick' && attr.initializer && ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
-          if (ts.isIdentifier(attr.initializer.expression)) {
-            interactions.push({
-              event: 'onClick',
-              elementTag: tag,
-              elementText: childInfo.staticText,
-              handlerProp: attr.initializer.expression.text,
-            });
-          }
+        if (attr.name.text === 'onClick' && value && ts.isIdentifier(value)) {
+          interactions.push({
+            event: 'onClick',
+            elementTag: tag,
+            elementText: childInfo.staticText,
+            handlerProp: value.text,
+          });
         }
       }
 
@@ -394,27 +280,18 @@ function analyzeJsxBody(
     }
 
     ts.forEachChild(node, visit);
-  }
-
+  };
   visit(body);
 }
 
-function getJsxTagName(node: ts.JsxElement | ts.JsxSelfClosingElement): string {
-  return ts.isJsxElement(node) ? node.openingElement.tagName.getText() : node.tagName.getText();
-}
-
-function getJsxAttributes(node: ts.JsxElement | ts.JsxSelfClosingElement): readonly ts.JsxAttributeLike[] {
-  return ts.isJsxElement(node) ? node.openingElement.attributes.properties : node.attributes.properties;
-}
-
-function extractJsxChildrenInfo(
+/** Static text and the (last) `{identifier}` child of an element. */
+function basicChildrenInfo(
   node: ts.JsxElement | ts.JsxSelfClosingElement,
   sourceFile: ts.SourceFile
 ): { staticText?: string; boundProp?: string } {
   if (ts.isJsxSelfClosingElement(node)) return {};
   const texts: string[] = [];
   let boundProp: string | undefined;
-
   for (const child of node.children) {
     if (ts.isJsxText(child)) {
       const trimmed = child.getText(sourceFile).trim();
@@ -423,9 +300,5 @@ function extractJsxChildrenInfo(
       boundProp = child.expression.text;
     }
   }
-
-  return {
-    staticText: texts.length > 0 ? texts.join(' ') : undefined,
-    boundProp,
-  };
+  return { staticText: texts.length > 0 ? texts.join(' ') : undefined, boundProp };
 }
