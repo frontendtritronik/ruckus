@@ -16,9 +16,9 @@ export const GITHUB_COM_TOKEN_CREDENTIAL = 'github-com-token-id';
 const FILE_NAME = 'Jenkinsfile.renovate';
 /**
  * The Ruckus version Jenkins installs: its own copy, never the application's devDependency.
- * TODO(release): point at the release tag once Ruckus Renovate v2 is released.
+ * TODO(release): pin a release tag instead of the main branch once Ruckus has versioned releases.
  */
-export const RUCKUS_GIT_REF = 'renovateV2';
+export const RUCKUS_GIT_REF = 'main';
 export const RUCKUS_PACKAGE_SPEC = `git+https://github.com/frontendtritronik/ruckus.git#${RUCKUS_GIT_REF}`;
 /** Where the Prepare stage installs it, relative to the Jenkins workspace */
 export const RUCKUS_BIN = '.ruckus/cli/node_modules/.bin/ruckus';
@@ -403,7 +403,7 @@ pipeline {
     }
     parameters {
         booleanParam(name: 'DRY_RUN', defaultValue: false, description: 'Check everything, but change nothing: no branches, statuses, PRs or comments.')
-        string(name: 'RECHECK_BRANCH', defaultValue: '', description: 'Optional: check only this renovate/* branch now (for example after pushing a fix). Renovate does not update branches in this run.')
+        string(name: 'RECHECK_BRANCH', defaultValue: '', description: 'Optional: check only this renovate/* branch now (for example after pushing a fix). Use the full name, e.g. renovate/axios-1.x. Renovate does not update branches before the check; its later pass can still create or rebase other branches, which the next run checks.')
     }
     environment {
         RENOVATE_TOKEN = credentials('${JENKINS_TOKEN_CREDENTIAL}')

@@ -76,7 +76,7 @@ Now you can run commands like: `npm run ruckus info`
 
 ### Renovate Tools for Dependency Management
 - `ruckus renovate init` : Save the target repository, credential and Renovate settings (Jenkins schedule, maximum open branches, maximum new PRs per run) to `ruckus.json`. Nothing is pushed to the repository. Renovate always opens PRs by itself and never automerges, so neither is asked.
-- `ruckus renovate check` : Run Renovate on demand against the repository's development branch (`dev`, `develop` or `development`) using the settings from `init`. No onboarding and no files are pushed.
+- `ruckus renovate check` : Run Renovate on demand against the repository's development branch (`dev`, `develop` or `development`) using the settings from `init`. No onboarding and no files are pushed. It runs Renovate only, without the Ruckus checks, so Renovate opens PRs as soon as it finds updates. Don't run it on a repository that uses the Jenkins job: its PRs skip the checks.
 - `ruckus renovate automate` : Open a PR that adds `Jenkinsfile.renovate` (cron trigger, the same Renovate settings, and the Ruckus security checks) to the development branch
 - `ruckus renovate info` : Display Renovate-specific configuration info
 - `ruckus renovate analyze` : Dependency impact report for a Renovate branch (run it inside a clone, on the branch). See "Dependency impact report" below.
@@ -86,7 +86,7 @@ Now you can run commands like: `npm run ruckus info`
 
 Self-hosted servers (GitLab, Gitea, GitHub Enterprise) are supported: the API address is taken from the repository URL you give `init`.
 
-`check` and `automate` pick the target branch with the same algorithm (`dev`, then `develop`, then `development`, then the first branch starting with `dev`) and fail with a clear message when no such branch exists. Renovate never reads a `renovate.json` from the repository in this setup: the settings travel as environment variables, so nothing is committed to `main`.
+`check` and `automate` pick the target branch with the same algorithm (`dev`, then `develop`, then `development`, then the first branch starting with `dev`) and fail with a clear message when no such branch exists. The settings travel as environment variables, so nothing is committed to the repository. Renovate still reads a Renovate config file (`renovate.json`, `.renovaterc`, `.github/renovate.json`, ...) when the repository's **default branch** has one, and its settings override the ones from Ruckus. Remove such a file; see "Upgrading from an earlier Ruckus" below.
 
 ### Code Health & Standards
 - `ruckus doctor` : Run a health check on the current project setup
@@ -95,7 +95,7 @@ Self-hosted servers (GitLab, Gitea, GitHub Enterprise) are supported: the API ad
 
 
 ## Project Configuration
-You can customize the CLI behavior for your specific project by creating a \`ruckus.json\` file in the root directory of your project. If this file is missing, the CLI will safely fall back to its default values. You can also generate the config file by running `ruckus renovate init`.
+You can customize the CLI behavior for your specific project by creating a `ruckus.json` file in the root directory of your project. If this file is missing, the CLI will safely fall back to its default values. You can also generate the config file by running `ruckus renovate init`.
 ### Default Values:
 ```json
 {
@@ -122,7 +122,7 @@ Supported naming strategies: kebab-case, camelCase, PascalCase, snake_case.
 
 Renovate commits as `Ruckus Renovate Bot <renovate-bot@ruckus.local>`, not as the token owner. This is what lets a developer push a fix to a `renovate/*` branch without Renovate overwriting it (see "Fixing a blocked update" below). You normally don't need to change it. If your Git server only accepts commits from known email addresses (for example a GitLab push rule), add `"gitAuthor": "Name <email>"` to the `renovate` block with an allowed address that **no developer uses**, then run `ruckus renovate automate` again. `init` keeps this key.
 
-To configure rules' in `ruckus check convention`, add this block in \`ruckus.json\` file:
+To configure rules' in `ruckus check convention`, add this block in the `ruckus.json` file:
 ```json
 "rules": {
     "folder-naming-kebab-case": "error",
@@ -340,7 +340,7 @@ Package data comes from `npm view`, so the registry and credentials in your `.np
 
 ## Jenkins Automation for Renovate
 
-`ruckus renovate automate` opens a pull request that adds `Jenkinsfile.renovate` to your development branch. The file contains everything Jenkins needs: the cron trigger you chose in `init`, the Node.js 24 tool, the Renovate settings and the Ruckus checks. Nothing is committed to `main`, and no `renovate.json` is needed.
+`ruckus renovate automate` opens a pull request that adds `Jenkinsfile.renovate` to your development branch. The file contains everything Jenkins needs: the cron trigger you chose in `init`, the Node.js 24 tool, the Renovate settings and the Ruckus checks. Nothing is committed to `main`, and no `renovate.json` is needed. If the repository's default branch has a Renovate config file, delete it: its settings override the Jenkinsfile's, and a `prCreation` setting in it (Ruckus v1 wrote one) lets Renovate open PRs without waiting for the checks.
 
 Renovate does not open a PR as soon as it finds an update. Ruckus first checks the update, and Renovate opens the PR only when every check passes. See "How the Jenkins job decides" below.
 
@@ -421,7 +421,7 @@ Skip this step when your repository is on github.com: the token from Step 2 is u
 1. Dashboard > New Item. Enter a name (for example `renovate-pipeline`), choose **Pipeline**, click OK.
 2. Under Pipeline, set Definition to **Pipeline script from SCM** and SCM to **Git**.
 3. Repository URL: the target repository (for example `https://gitlab.com/group/project`). For a private repository, Jenkins needs a **clone credential**, see "Clone credential for private repositories" below. Without it the URL field shows `Failed to connect to repository ... HTTP Basic: Access denied`.
-4. Branches to build: `*/dev` (or your preferred target branch).
+4. Branches to build: `*/chore/jenkins-renovate`, the branch `automate` pushed the Jenkinsfile to. After the setup PR is merged, change it to your development branch (Step 5).
 5. Script Path: exactly `Jenkinsfile.renovate`.
 6. Save.
 
@@ -439,11 +439,11 @@ This is a second credential, separate from `renovate-token-id`: the Secret text 
 
 1. Click **Build Now**. The first build is required: Jenkins only registers the cron trigger after it has read the Jenkinsfile once. From the second build on, **Build with Parameters** shows two options:
    - `DRY_RUN`: runs every check but changes nothing (no branches, statuses, PRs or comments).
-   - `RECHECK_BRANCH`: checks only this `renovate/*` branch now, for example right after pushing a fix (see "Fixing a blocked update"). Renovate does not update branches in such a run.
+   - `RECHECK_BRANCH`: checks only this `renovate/*` branch now, for example right after pushing a fix (see "Fixing a blocked update"). Use the full name, for example `renovate/axios-1.x`, one branch per run. The stage "Renovate: update branches" is skipped, so the branch is checked exactly as you pushed it. The stage "Renovate: open PRs" still runs normally: it opens the PR if the branch is green, and it may also create or rebase other branches, which the next run checks (no PR opens for them before that).
 2. Open the build and choose Console Output. A healthy run shows:
    - `node --version` printing `v24.22.3` or newer
    - the Renovate version number (from `npx renovate@45.25.3 --version`: `45.25.3`)
-   - `Agent is ready.` from `ruckus renovate prepare`
+   - `Agent is ready.` from `ruckus renovate prepare` (or `Agent is ready, but read the N item(s) marked [!] above.` when Prepare found a project problem, see Troubleshooting)
    - unless you did Step 2b or the repository is on github.com: a `WARNING: Jenkins credential 'github-com-token-id' not found` line (harmless)
    - in the three check stages ("Ruckus: dependency impact", "Ruckus: vulnerabilities", "Ruckus: install, test, build"): one line per `renovate/*` branch with that check's result
    - in "Ruckus: decide and post statuses": one block per branch ending with `decision: PASSED`, `MANUAL_REVIEW`, `UNKNOWN` or `BLOCKED`, then a summary
@@ -469,7 +469,7 @@ Each run has eight stages:
 
 | Stage | What happens |
 |-------|--------------|
-| Prepare | Installs its own copy of Ruckus (never the one in your `package.json`), checks Node.js, npm and git, and downloads Trivy if the agent has none |
+| Prepare | Installs its own copy of Ruckus from the `main` branch of the Ruckus repository (never the one in your `package.json`), checks Node.js, npm and git, and downloads Trivy if the agent has none |
 | Renovate: update branches | Renovate creates and updates `renovate/*` branches. It opens no PR yet. |
 | Ruckus: dependency impact | Picks the `renovate/*` branches to check, marks their three statuses "pending", and analyzes each update's impact on your code |
 | Ruckus: vulnerabilities | Scans each branch and the point where it left the development branch with Trivy, and compares |
@@ -553,6 +553,8 @@ If you would rather not take the update yet, leave the branch as it is: it stays
 Because Renovate commits under its own bot identity, it sees your commit and leaves the branch alone from then on. It no longer rebases or updates that branch. If you close such a PR without merging, Ruckus does not open it again.
 
 > **Upgrading from an earlier Ruckus:** branches that Renovate created before this version were committed under the token owner's name, so Renovate now treats them as edited by a person. Their PRs stay open and can be merged as usual, and Renovate posts a one-time "Edited/Blocked" comment on each. To let Renovate take a PR over again, tick its rebase/retry checkbox: Renovate rebuilds the branch on the next run. Don't close the PR (or delete its branch, which closes the PR) to reset it: Renovate treats a closed PR as "skip this version". `ruckus renovate automate` prints this notice when it upgrades a repository that has open Renovate PRs.
+>
+> **Upgrading from Ruckus v1:** v1's `ruckus renovate init` wrote a `renovate.json` (with `prCreation`, `automerge` and `schedule`), which may have been committed. Delete it from the repository's default branch: Renovate still reads it, and its `prCreation` lets PRs open before the checks finish. The `autoPr` / `autoMerge` keys in `ruckus.json` are ignored. Then run `ruckus renovate automate` to replace the v1 Jenkinsfile.
 
 ### Troubleshooting
 
@@ -566,7 +568,8 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | `npx` or git cannot reach the network | The Jenkins agent needs outbound access to the npm registry and your Git host. |
 | `HTTP Basic: Access denied` on the Repository URL field | Private repository without a clone credential. See "Clone credential for private repositories". |
 | 401/403 from the provider | The token is expired or lacks scopes. Update the credential (Step 2). |
-| PRs target `main` | A `renovate.json` on `main` can override the target branch. Remove its `baseBranches` / `baseBranchPatterns` entry. |
+| PRs target `main` | A Renovate config file on the default branch can override the target branch. Delete the file (or at least its `baseBranches` / `baseBranchPatterns` entry). |
+| PRs open without waiting for the three `ruckus/*` statuses | A Renovate config file on the default branch sets `prCreation` (Ruckus v1's `renovate.json` does), or someone ran `ruckus renovate check`. Delete the file; use the Jenkins job instead of `check`. |
 | No automatic builds | Run Build Now once. Also confirm the job reads the file that contains the `triggers` block. |
 | A fix you pushed to a `renovate/*` branch disappeared | The commit was made with the same email address Renovate commits as. Commit with your own identity (`git config user.email`). If you set `gitAuthor` in `ruckus.json`, it must be an address no developer uses. |
 | Renovate comments "Edited/Blocked" on an older PR | Expected once after upgrading. See "Fixing a blocked update". |
