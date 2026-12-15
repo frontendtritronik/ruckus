@@ -137,6 +137,8 @@ describe('application validation steps', () => {
     it('reuses only a passed validation of the same commit', () => {
         expect(reusableValidation('Passed: npm ci, npm run test')).toEqual(['npm ci', 'npm run test']);
         expect(reusableValidation('Failed at npm run build')).toBeNull();
+        expect(reusableValidation('Passed: npm ci (checked locally)')).toBeNull();
+        expect(reusableValidation('Passed: npm ci (checked locally)', true)).toEqual(['npm ci']);
     });
 
     it('scans development dependencies and reuses the database', () => {
@@ -526,6 +528,27 @@ describe('validate and publish against a local repository', () => {
         git('checkout', '-q', 'dev');
     });
     afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    it('marks the statuses of a local check, and Jenkins does not reuse its pass', async () => {
+        const client = new FakeClient();
+        const scanner = (o: { outputFile: string }) => { fs.writeFileSync(o.outputFile, '{"Results":[]}'); return { ok: true }; };
+        const run = async (local: boolean) => {
+            const context = resolvePipelineContext({ provider: 'github', repoUrl: 'https://github.com/o/app', base: 'dev', work: path.join(root, 'work-local'), reports: path.join(root, `reports-local-${local}`), local }, { RENOVATE_TOKEN: 't' }, root);
+            const workspace = new RepoWorkspace({ root: context.workRoot, repoUrl: context.repoUrl, provider: 'github', token: 't', baseBranch: 'dev', remoteOverride: remote });
+            return validateCandidates({ context, client, workspace, fetchManifest: null, releaseSource: null, scanner, only: ['renovate/good'] });
+        };
+
+        const [local] = await run(true);
+        const sha = local!.sha;
+        expect(client.statuses.get(sha)!.map(s => s.description)).toEqual(expect.arrayContaining([expect.stringMatching(/^Passed: .* \(checked locally\)$/)]));
+        expect(client.statuses.get(sha)!.every(s => s.description.endsWith(' (checked locally)'))).toBe(true);
+        expect((await run(true))[0]!.validationReused).toBe(true);
+
+        // Jenkins runs install/test/build itself; its statuses replace the local ones
+        const [jenkins] = await run(false);
+        expect(jenkins!.validationReused).toBe(false);
+        expect(client.statuses.get(sha)!.some(s => s.description.endsWith(' (checked locally)'))).toBe(false);
+    }, 180_000);
 
     it('checks that the base branch exists before Renovate runs', () => {
         const options = { repoUrl: 'https://github.com/o/app', provider: 'github', token: 't', remoteOverride: remote };

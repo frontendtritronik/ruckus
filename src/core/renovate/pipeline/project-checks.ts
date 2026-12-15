@@ -5,7 +5,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { firstCommittedLockfile } from '../impact/git-source';
+import { firstCommittedLockfile, readFileAt } from '../impact/git-source';
 import { PackageManager, RootManifest, bothLockfilesNote, detectPackageManager, needsLockfileChoice } from '../impact/lockfile';
 
 export interface SshDependency {
@@ -72,23 +72,38 @@ function displayUrl(url: string): string {
 
 export type ProjectCheckRow = { level: 'info' | 'warning'; name: string; detail: string };
 
-/** Rows for 'prepare' about the project in 'dir'; empty when it has no package.json (a local run elsewhere) */
+/** Rows for 'prepare' about the project in 'dir' (a checkout); empty when it has no package.json */
 export function checkProject(dir: string): ProjectCheckRow[] {
-    const manifestFile = path.join(dir, 'package.json');
-    if (!fs.existsSync(manifestFile)) return [];
+    const read = (file: string) => {
+        const full = path.join(dir, file);
+        return fs.existsSync(full) ? fs.readFileSync(full, 'utf-8') : null;
+    };
+    return projectRows(read, () => firstCommittedLockfile(dir, 'HEAD'));
+}
+
+/** The same rows for a commit of a clone without a checkout ('check' reads its own clone of the development branch) */
+export function checkProjectAt(cwd: string, ref: string): ProjectCheckRow[] {
+    return projectRows(file => readFileAt(cwd, ref, file), () => firstCommittedLockfile(cwd, ref));
+}
+
+function projectRows(read: (file: string) => string | null, committedFirst: () => PackageManager | null): ProjectCheckRow[] {
+    const manifestText = read('package.json');
+    if (manifestText === null) return [];
     let manifest: RootManifest;
     try {
-        manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf-8'));
+        manifest = JSON.parse(manifestText);
     } catch (error) {
         return [{ level: 'warning', name: 'Project', detail: `package.json is not valid JSON: ${(error as Error).message}` }];
     }
 
-    const hasPackageLock = fs.existsSync(path.join(dir, 'package-lock.json'));
-    const hasYarnLock = fs.existsSync(path.join(dir, 'yarn.lock'));
+    const packageLock = read('package-lock.json');
+    const yarnLock = read('yarn.lock');
+    const hasPackageLock = packageLock !== null;
+    const hasYarnLock = yarnLock !== null;
     const choice = needsLockfileChoice(manifest, hasPackageLock, hasYarnLock);
     let manager: PackageManager;
     try {
-        manager = detectPackageManager({ packageJson: manifest, hasPackageLock, hasYarnLock, committedFirst: choice ? firstCommittedLockfile(dir, 'HEAD') : null });
+        manager = detectPackageManager({ packageJson: manifest, hasPackageLock, hasYarnLock, committedFirst: choice ? committedFirst() : null });
     } catch (error) {
         return [{ level: 'warning', name: 'Project', detail: `${(error as Error).message} Until then every branch reports "check could not run".` }];
     }
@@ -98,8 +113,7 @@ export function checkProject(dir: string): ProjectCheckRow[] {
         ? { level: 'warning', name: 'Project', detail: `${label}. ${bothLockfilesNote(manager)}` }
         : { level: 'info', name: 'Project', detail: label }];
 
-    const lockText = fs.readFileSync(path.join(dir, manager === 'yarn' ? 'yarn.lock' : 'package-lock.json'), 'utf-8');
-    const ssh = sshDependencies(manager, manifest, lockText);
+    const ssh = sshDependencies(manager, manifest, (manager === 'yarn' ? yarnLock : packageLock)!);
     if (ssh.length) {
         const install = manager === 'yarn' ? 'yarn install' : 'npm ci';
         const list = ssh.map(d => `${d.name} (${displayUrl(d.url)}, in ${d.file})`).join('; ');
