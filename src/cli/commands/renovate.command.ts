@@ -1,18 +1,18 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import prompts from 'prompts';
-import { execSync } from 'child_process';
 import { logger } from '../../core/logger';
 import { handleError } from '../../core/errors';
 import { DEFAULT_BRANCH_LIMIT, DEFAULT_PR_HOURLY_LIMIT, RenovateSettings, effectiveGitAuthor, isValidLimit, updateConfig, loadConfig } from '../../core/config';
 import { isGitHubDotCom, isSupportedProvider } from '../../core/providers/api-base';
 import { stripJsonComments } from '../../core/doctor'; 
 import { getSecureToken, saveSecureToken, validateToken } from '../../core/credentials';
-import { RENOVATE_MIN_NODE, RENOVATE_PACKAGE, RENOVATE_TIMEZONE, RENOVATE_VERSION, buildRenovateEnv, loadRenovateSettings, nodeVersionError } from '../../core/renovate';
+import { RENOVATE_MIN_NODE, RENOVATE_TIMEZONE, RENOVATE_VERSION, loadRenovateSettings } from '../../core/renovate';
 import { runAnalyzeCommand } from './renovate-analyze';
 import { parsePipelineArgs, runPrepare, runPublish, runValidate } from './renovate-pipeline';
 import { DEFAULT_CRON, WEEKDAYS, cronError, cronFrequencyWarning, dailyCron, describeCron, hourlyCron, parseTime, weeklyCron } from '../../core/renovate/cron';
-import { GITHUB_COM_TOKEN_CREDENTIAL, JENKINS_NODEJS_TOOL, JENKINS_TOKEN_CREDENTIAL, WORKING_BRANCH,checkIdempotency, createBranch, createPullRequest, deleteBranch, generateJenkinsfile, listRenovatePullRequests, pushFileViaAPI, resolveDevBranch, resolveRepoContext } from '../../core/automate';
+import { parseCheckArgs, runCheck } from './renovate-check';
+import { GITHUB_COM_TOKEN_CREDENTIAL, JENKINS_NODEJS_TOOL, JENKINS_TOKEN_CREDENTIAL, WORKING_BRANCH,checkIdempotency, createBranch, createPullRequest, deleteBranch, generateJenkinsfile, getAuthHeaders, listRenovatePullRequests, pushFileViaAPI, resolveDevBranch, resolveRepoContext } from '../../core/automate';
 
 export async function runRenovateCommand(args: string[]): Promise<void> {
     const subCommand = args[0];
@@ -20,7 +20,7 @@ export async function runRenovateCommand(args: string[]): Promise<void> {
     if (subCommand === 'init') {
         await handleInit(args);
     } else if (subCommand === 'check') {
-        await handleCheck();
+        await handleCheck(args.slice(1));
     } else if (subCommand === 'automate') {
         await handleJenkins();
     } else if (subCommand === 'info') {
@@ -302,51 +302,16 @@ async function promptJenkinsSchedule(): Promise<string | undefined> {
  * On-demand Renovate run. Targets the same development branch as 'renovate automate',
  * uses the settings saved by 'init', and pushes nothing to the repository (no onboarding).
  */
-async function handleCheck(): Promise<void> {
-    // Fail before any API call or download: the latest Renovate cannot start on an old Node.js
-    const nodeError = nodeVersionError();
-    if (nodeError) handleError(nodeError);
-
-    const { provider, host, repoTarget, token, headers } = resolveRepoContext();
-    const settings = loadRenovateSettings();
-
-    console.log(`\nResolving development branch...`);
-    const targetDev = await resolveDevBranch(provider, host, repoTarget, headers);
-    logger.success(`Resolved target branch: ${targetDev.name} (SHA: ${targetDev.sha.substring(0, 7)})`);
-
-    console.log(`\nRunning Renovate on demand for ${repoTarget} on '${targetDev.name}'...`);
-    console.log('Onboarding is disabled and no files are pushed; settings come from ruckus.json.\n');
-
-    const envVariables: Record<string, string> = {
-        ...process.env as Record<string, string>,
-        ...buildRenovateEnv({ provider, host, baseBranch: targetDev.name, settings }),
-        RENOVATE_TOKEN: token
-    };
-
-    // Show which Renovate version runs: versions that predate the baseBranches -> baseBranchPatterns rename ignore the base branch
+async function handleCheck(args: string[]): Promise<void> {
     try {
-        const version = execSync(`npx --yes ${RENOVATE_PACKAGE} --version`, {
-            encoding: 'utf-8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-            env: envVariables
-        }).toString().trim();
-        if (version) console.log(`Renovate version: ${version}\n`);
-    } catch {
-        // Informational only; the run below reports real failures
-    }
-
-    try {
-        // Execute Renovate via npx, passing the local token as an environment variable
-        execSync(`npx --yes ${RENOVATE_PACKAGE} ${repoTarget}`, {
-            stdio: 'inherit',
-            env: envVariables
-        });
-        logger.success('Renovate run completed successfully.');
+        const { exitCode, target } = await runCheck(parseCheckArgs(args));
+        process.exitCode = exitCode;
+        if (exitCode === 0 && target) {
+            await reportRenovatePullRequests(target.provider, target.host, target.repo, getAuthHeaders(target.provider, target.token), target.baseBranch);
+        }
     } catch (error) {
-        handleError("Renovate run failed. See the logs above for details.");
+        handleError((error as Error).message);
     }
-
-    await reportRenovatePullRequests(provider, host, repoTarget, headers, targetDev.name);
 }
 
 /**

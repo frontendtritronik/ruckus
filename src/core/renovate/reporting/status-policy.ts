@@ -77,6 +77,13 @@ export const STATUS_CONTEXT = {
 } as const;
 
 /** Shown on a commit while Ruckus checks it; replaced by the result when the check finishes */
+/** Added to every status a local 'ruckus renovate check' posts, so a laptop result is recognisable */
+export const LOCAL_STATUS_MARK = ' (checked locally)';
+
+export function markLocal(description: string, local: boolean): string {
+    return local && !description.endsWith(LOCAL_STATUS_MARK) ? `${description}${LOCAL_STATUS_MARK}` : description;
+}
+
 export const PENDING_STATUSES: { context: string; state: 'pending'; description: string }[] = [
     { context: STATUS_CONTEXT.impact, state: 'pending', description: 'Checking how the update affects the code…' },
     { context: STATUS_CONTEXT.cve, state: 'pending', description: 'Scanning for new vulnerabilities…' },

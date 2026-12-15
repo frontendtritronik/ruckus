@@ -21,7 +21,7 @@ import { publishResults } from '../../core/renovate/pipeline/publish';
 import { RepoWorkspace, remoteBranchExists } from '../../core/renovate/pipeline/workspace';
 import { GitHubReleaseSource } from '../../core/renovate/release/github-releases';
 import { TrivyResolution, ensureTrivy } from '../../core/renovate/security/trivy-install';
-import { checkProject } from '../../core/renovate/pipeline/project-checks';
+import { ProjectCheckRow, checkProject } from '../../core/renovate/pipeline/project-checks';
 import { githubComToken } from './renovate-analyze';
 
 export interface PipelineCliArgs extends PipelineArgs {
@@ -38,6 +38,13 @@ const VALUE_OPTIONS: Record<string, keyof PipelineCliArgs> = {
     '--provider': 'provider', '--repo-url': 'repoUrl', '--base': 'base', '--work': 'work', '--reports': 'reports', '--trivy': 'trivy'
 };
 
+/** RECHECK_BRANCH comes from a Jenkins form (and 'check --branch' from a terminal): accept only Renovate branch names */
+export function renovateBranchName(value: string): string {
+    const branch = value.trim();
+    if (!/^renovate\/[\w./@+-]+$/.test(branch) || branch.includes('..')) throw new Error(`'${branch}' is not a Renovate branch name (expected renovate/...).`);
+    return branch;
+}
+
 export function parsePipelineArgs(args: string[]): PipelineCliArgs {
     const parsed: PipelineCliArgs = { branches: [], revalidate: false, registry: true, releaseNotes: true, dryRun: false };
     for (let i = 0; i < args.length; i++) {
@@ -53,12 +60,7 @@ export function parsePipelineArgs(args: string[]): PipelineCliArgs {
         if (arg !== '--branch' && arg !== '--timeout' && arg !== '--step' && !VALUE_OPTIONS[arg]) throw new Error(`Unknown option '${arg}'.`);
         if (!value || value.startsWith('--')) throw new Error(`Option ${arg} needs a value.`);
         i++;
-        if (arg === '--branch') {
-            const branch = value.trim();
-            // RECHECK_BRANCH comes from a Jenkins form: accept only Renovate branch names
-            if (!/^renovate\/[\w./@+-]+$/.test(branch) || branch.includes('..')) throw new Error(`'${branch}' is not a Renovate branch name (expected renovate/...).`);
-            parsed.branches.push(branch);
-        }
+        if (arg === '--branch') parsed.branches.push(renovateBranchName(value));
         else if (arg === '--step') {
             if (!(GATE_STEPS as readonly string[]).includes(value)) throw new Error(`--step must be one of: ${GATE_STEPS.join(', ')}.`);
             parsed.step = value as GateStep;
@@ -84,16 +86,23 @@ function toolVersion(command: string): string | null {
     return result.status === 0 ? (result.stdout ?? '').trim().split(/\r?\n/)[0] ?? '' : null;
 }
 
-function describeTrivy(trivy: Extract<TrivyResolution, { ok: true }>): string {
-    const where = trivy.location ? path.relative(process.cwd(), trivy.location) || trivy.location : '';
+export function describeTrivy(trivy: Extract<TrivyResolution, { ok: true }>): string {
+    const relative = trivy.location ? path.relative(process.cwd(), trivy.location) : '';
+    // Inside the workspace (Jenkins) a short relative path; the per-user cache of 'check' in full
+    const where = !trivy.location ? '' : relative && !relative.startsWith('..') && !path.isAbsolute(relative) ? relative : trivy.location;
     if (trivy.source === 'downloaded') return `${trivy.version} (downloaded to ${where}, checksum verified)`;
     if (trivy.source === 'cached') return `${trivy.version} (from ${where})`;
     if (trivy.source === 'option') return `${trivy.version} (${trivy.executable})`;
     return `${trivy.version} (on PATH)`;
 }
 
-export async function runPrepare(args: PipelineCliArgs): Promise<number> {
-    console.log('\nChecking this agent for the Ruckus Renovate pipeline:');
+/**
+ * projectRows: the project checks for 'check', which reads its own clone of the development branch
+ * (in Jenkins the workspace is a checkout of it, so the current folder is checked).
+ */
+export async function runPrepare(args: PipelineCliArgs, options: { projectRows?: ProjectCheckRow[] } = {}): Promise<number> {
+    const machine = args.local ? 'This computer' : 'Agent';
+    console.log(`\nChecking ${args.local ? 'this computer' : 'this agent'} for the Ruckus Renovate pipeline:`);
     let ok = true;
     const row = (good: boolean, name: string, detail: string) => {
         console.log(`   [${good ? '✓' : '✗'}] ${name.padEnd(8)} ${detail}`);
@@ -111,7 +120,7 @@ export async function runPrepare(args: PipelineCliArgs): Promise<number> {
     const npm = toolVersion('npm --version');
     row(!!npm, 'npm', npm ?? 'not found on PATH');
 
-    const trivy = await ensureTrivy({ workRoot: path.resolve(args.work ?? '.ruckus'), explicit: args.trivy, log: message => console.log(`   ${message}`) });
+    const trivy = await ensureTrivy({ workRoot: path.resolve(args.tools ?? args.work ?? '.ruckus'), explicit: args.trivy, log: message => console.log(`   ${message}`) });
     row(trivy.ok, 'Trivy', trivy.ok ? describeTrivy(trivy) : trivy.error);
 
     // In Jenkins the repository and base branch are known; locally this is skipped without settings
@@ -132,13 +141,13 @@ export async function runPrepare(args: PipelineCliArgs): Promise<number> {
         row(exists, 'Repo', exists
             ? `${context.repo}, branch '${context.baseBranch}' found`
             : error
-                ? `cannot reach ${context.repo}: ${error.replace(/Basic \S+/g, 'Basic ***')}. Check the network and the '${'renovate-token-id'}' credential.`
+                ? `cannot reach ${context.repo}: ${error.replace(/Basic \S+/g, 'Basic ***')}. Check the network and ${args.local ? "the token saved by 'ruckus renovate init'" : "the 'renovate-token-id' credential"}.`
                 : `branch '${context.baseBranch}' does not exist in ${context.repo}. Renovate is not started, because it would close every Renovate PR. Run 'ruckus renovate automate' again after renaming the development branch.`);
     }
 
     // The workspace is a checkout of the development branch: warn about what would fail on every branch
     let warnings = 0;
-    for (const project of checkProject(process.cwd())) {
+    for (const project of options.projectRows ?? checkProject(process.cwd())) {
         if (project.level === 'warning') warnings++;
         console.log(`   [${project.level === 'warning' ? '!' : 'i'}] ${project.name.padEnd(8)} ${project.detail}`);
     }
@@ -146,9 +155,9 @@ export async function runPrepare(args: PipelineCliArgs): Promise<number> {
     const yarn = toolVersion('yarn --version');
     console.log(`   [i] Yarn     ${yarn ? yarn : 'not installed (Yarn v1 projects use npx yarn@1.22.22)'}`);
 
-    if (ok && warnings) logger.warning(`Agent is ready, but read the ${warnings} item(s) marked [!] above.`);
-    else if (ok) logger.success('Agent is ready.');
-    else logger.error('Agent is not ready: fix the items marked [✗].');
+    if (ok && warnings) logger.warning(`${machine} is ready, but read the ${warnings} item(s) marked [!] above.`);
+    else if (ok) logger.success(`${machine} is ready.`);
+    else logger.error(`${machine} is not ready: fix the items marked [✗].`);
     return ok ? 0 : 1;
 }
 
@@ -169,7 +178,7 @@ export async function runValidate(args: PipelineCliArgs): Promise<number> {
     // Normally ready since 'prepare'; without Trivy the CVE check of every branch reports the error
     let trivyExecutable = args.trivy;
     if (!args.step || args.step === 'cve') {
-        const trivy = await ensureTrivy({ workRoot: context.workRoot, explicit: args.trivy, log: message => console.log(message) });
+        const trivy = await ensureTrivy({ workRoot: context.toolsRoot, explicit: args.trivy, log: message => console.log(message) });
         if (trivy.ok) {
             console.log(`Trivy ${describeTrivy(trivy)}`);
             trivyExecutable = trivy.executable;
