@@ -8,8 +8,9 @@
  *
  * Same order and the same code as the Jenkinsfile: Prepare, Renovate (branches only, PRs wait for green
  * statuses), the three checks, Renovate (opens PRs for green branches), publish. Settings and the token come
- * from 'ruckus renovate init'; Trivy is downloaded when missing. Nothing is written into the project: the
- * clone, reports and Renovate logs go to the per-user cache folder.
+ * from 'ruckus renovate init'; Trivy, and pnpm or Yarn 1 for projects that use them, are installed when
+ * missing. Nothing is written into the project: the clone, reports, tools and Renovate logs go to the
+ * per-user cache folder.
  */
 import { spawnSync } from 'child_process';
 import * as fs from 'fs';
@@ -20,7 +21,8 @@ import { Provider, isSupportedProvider } from '../../core/providers/api-base';
 import { ProviderClient, createProviderClient } from '../../core/providers/client';
 import { RENOVATE_PACKAGE, buildRenovateEnv, loadRenovateSettings, nodeVersionError } from '../../core/renovate';
 import { findActiveRuns, localRunPaths, LocalRunPaths } from '../../core/renovate/pipeline/local-run';
-import { ProjectCheckRow, checkProjectAt } from '../../core/renovate/pipeline/project-checks';
+import { ProjectCheck, inspectProjectAt } from '../../core/renovate/pipeline/project-checks';
+import { withToolsPath } from '../../core/renovate/validation/package-manager-tools';
 import { RepoWorkspace } from '../../core/renovate/pipeline/workspace';
 import { PipelineCliArgs, renovateBranchName, runPrepare, runPublish, runValidate } from './renovate-pipeline';
 
@@ -64,8 +66,8 @@ export interface CheckDeps {
     resolveTarget(): Promise<CheckTarget>;
     settings(): ReturnType<typeof loadRenovateSettings>;
     client(target: CheckTarget): ProviderClient;
-    /** Project rows for Prepare, read from Ruckus' clone of the development branch */
-    projectRows(target: CheckTarget, paths: LocalRunPaths): ProjectCheckRow[];
+    /** Project checks for Prepare, read from Ruckus' clone of the development branch */
+    project(target: CheckTarget, paths: LocalRunPaths): ProjectCheck;
     /** Runs Renovate once and returns its exit code */
     renovate(repo: string, env: NodeJS.ProcessEnv): number;
     prepare: typeof runPrepare;
@@ -84,13 +86,13 @@ export const defaultCheckDeps: CheckDeps = {
     },
     settings: () => loadRenovateSettings(),
     client: target => createProviderClient({ provider: target.provider, host: target.host, repo: target.repo, token: target.token }),
-    projectRows(target, paths) {
+    project(target, paths) {
         try {
             const workspace = new RepoWorkspace({ root: paths.work, repoUrl: target.repoUrl, provider: target.provider, token: target.token, baseBranch: target.baseBranch });
             workspace.sync();
-            return checkProjectAt(workspace.dir, workspace.baseRef());
+            return inspectProjectAt(workspace.dir, workspace.baseRef());
         } catch (error) {
-            return [{ level: 'warning', name: 'Project', detail: `not checked: ${(error as Error).message}` }];
+            return { rows: [{ level: 'warning', name: 'Project', detail: `not checked: ${(error as Error).message}` }], project: null };
         }
     },
     renovate(repo, env) {
@@ -154,7 +156,7 @@ export async function runCheck(args: CheckArgs, deps: CheckDeps = defaultCheckDe
     log(`   Files: ${paths.work}`);
 
     stage('Prepare');
-    if (await deps.prepare(pipelineArgs, { projectRows: deps.projectRows(target, paths) }) !== 0) {
+    if (await deps.prepare(pipelineArgs, { project: deps.project(target, paths) }) !== 0) {
         logger.error('Stopped: fix the items marked [✗] above, then run the check again.');
         return { exitCode: 1, target };
     }
@@ -174,7 +176,9 @@ export async function runCheck(args: CheckArgs, deps: CheckDeps = defaultCheckDe
         stage(name);
         const logFile = path.join(paths.work, file);
         fs.rmSync(logFile, { force: true });
-        const code = deps.renovate(target.repo, checkRenovateEnv(target, settings, { dryRun: args.dryRun, logFile }));
+        // As in the Jenkinsfile: the pnpm / Yarn that Prepare provided come first on PATH
+        const env = withToolsPath(checkRenovateEnv(target, settings, { dryRun: args.dryRun, logFile }), [path.join(paths.work, 'bin')]);
+        const code = deps.renovate(target.repo, env);
         if (code !== 0) logger.error(`Renovate failed (exit code ${code}). Full log: ${logFile}`);
         return code === 0;
     };

@@ -5,7 +5,7 @@
 import { spawnSync } from 'child_process';
 
 export interface TrivyScanOptions {
-    /** Folder that contains package-lock.json or yarn.lock */
+    /** Folder that contains package-lock.json, yarn.lock or pnpm-lock.yaml */
     directory: string;
     /** Where the JSON report is written */
     outputFile: string;

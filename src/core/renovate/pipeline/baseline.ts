@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { extractErrorLines } from '../remediation/evidence-pack';
 import { BaselineCheck, ValidationStepName } from '../reporting/status-policy';
-import { validateApplication } from '../validation/run-validation';
+import { ValidateApplicationOptions, validateApplication } from '../validation/run-validation';
 import { RepoWorkspace } from './workspace';
 
 export interface CommitCheck {
@@ -29,6 +29,9 @@ export class BaselineValidator {
         cacheFile: string;
         logDir: string;
         timeoutMs?: number;
+        /** Where pnpm / Yarn are installed when PATH has no suitable version */
+        toolsRoot?: string;
+        tools?: ValidateApplicationOptions['tools'];
         log?: (message: string) => void;
         /** Tests only: replaces the real install/test/build */
         run?: (sha: string, logFile: string) => Promise<CommitCheck>;
@@ -65,7 +68,7 @@ export class BaselineValidator {
         let worktree: string | null = null;
         try {
             worktree = this.options.workspace.addWorktree(sha, `baseline-${sha.slice(0, 12)}`);
-            const validation = await validateApplication({ dir: worktree, logFile, timeoutMs: this.options.timeoutMs });
+            const validation = await validateApplication({ dir: worktree, logFile, timeoutMs: this.options.timeoutMs, toolsRoot: this.options.toolsRoot, tools: this.options.tools });
             if (validation.status === 'passed') return { result: 'passed' };
             if (validation.status === 'error') return { result: 'error', error: validation.error };
             return {

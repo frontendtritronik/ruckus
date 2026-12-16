@@ -31,9 +31,9 @@ function fakeDeps(root: string, overrides: Partial<Omit<CheckDeps, 'client'>> & 
         resolveTarget: async () => TARGET,
         settings: () => SETTINGS,
         client: () => client as unknown as ProviderClient,
-        projectRows: () => [{ level: 'info', name: 'Project', detail: 'npm (package-lock.json)' }],
+        project: () => ({ rows: [{ level: 'info', name: 'Project', detail: 'npm (package-lock.json)' }], project: null }),
         renovate: (repo, env) => { calls.push(`renovate ${repo}`); envs.push(env); return renovateCodes.shift() ?? 0; },
-        prepare: async (a, o) => { calls.push(`prepare ${o?.projectRows?.length ?? 0} row(s)`); args.prepare = a; return prepareCode ?? 0; },
+        prepare: async (a, o) => { calls.push(`prepare ${o?.project?.rows.length ?? 0} row(s)`); args.prepare = a; return prepareCode ?? 0; },
         validate: async a => { calls.push(`validate ${a.branches.join(',') || 'all'}`); args.validate = a; return 0; },
         publish: async a => { calls.push('publish'); args.publish = a; return 0; },
         cacheDir: root,
@@ -99,7 +99,7 @@ describe('ruckus renovate check', () => {
         const client = new StatusClient();
         client.branches = [{ name: 'renovate/a', sha: 'a1' }, { name: 'renovate/b', sha: 'b1' }, { name: 'feature/x', sha: 'f1' }];
         const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
-        client.statuses.set('a1', [{ context: 'ruckus/application', state: 'pending', description: 'Running install, test and build…', updatedAt: minutesAgo(4) }]);
+        client.statuses.set('a1', [{ context: 'ruckus/application', state: 'pending', description: 'Running install, test and buildâ€¦', updatedAt: minutesAgo(4) }]);
         client.statuses.set('b1', [{ context: 'ruckus/application', state: 'pending', description: '', updatedAt: minutesAgo(180) }]);
 
         const blocked = fakeDeps(root, { statusClient: client });
