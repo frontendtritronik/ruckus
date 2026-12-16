@@ -30,6 +30,10 @@ export function runConfigCommand(): void {
             console.log('PRs Per Hour'.padEnd(LABEL_WIDTH) + config.renovate.prHourlyLimit);
             console.log('Jenkins Cron'.padEnd(LABEL_WIDTH) + config.renovate.cron);
         }
+        if (config.sonarqube) {
+            console.log('SonarQube URL'.padEnd(LABEL_WIDTH) + config.sonarqube.url);
+            console.log('SonarQube Project'.padEnd(LABEL_WIDTH) + config.sonarqube.projectKey);
+        }
 
         printRules(config.rules);
 

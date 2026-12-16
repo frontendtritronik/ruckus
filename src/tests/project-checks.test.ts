@@ -23,7 +23,7 @@ left-pad@^1.3.0:
 
 "ruckus@github:frontendtritronik/ruckus#main":
   version "1.0.0"
-  resolved "https://codeload.github.com/frontendtritronik/ruckus/tar.gz/326bf2e83473651555df443d6c9a608e7a915bbf"
+  resolved "git+ssh://git@github.com/frontendtritronik/ruckus.git#326bf2e83473651555df443d6c9a608e7a915bbf"
 `;
 
 const NPM_LOCK = JSON.stringify({
@@ -38,7 +38,8 @@ const NPM_LOCK = JSON.stringify({
 describe('SSH dependencies', () => {
     it('flags every SSH entry for Yarn, which really uses SSH', () => {
         expect(sshDependencies('yarn', {}, YARN_LOCK)).toEqual([
-            { name: '@scope/tool', url: 'git+ssh://git@github.com/org/tool.git#0123456789abcdef', file: 'yarn.lock' }
+            { name: '@scope/tool', url: 'git+ssh://git@github.com/org/tool.git#0123456789abcdef', file: 'yarn.lock' },
+            { name: 'ruckus', url: 'git+ssh://git@github.com/frontendtritronik/ruckus.git#326bf2e83473651555df443d6c9a608e7a915bbf', file: 'yarn.lock' }
         ]);
         expect(sshDependencies('yarn', { devDependencies: { tool: 'git@gitea.company.example:team/tool.git' } }, '')).toEqual([
             { name: 'tool', url: 'git@gitea.company.example:team/tool.git', file: 'package.json' }
@@ -51,7 +52,7 @@ describe('SSH dependencies', () => {
     });
 
     it('explains an SSH failure in the fix guide', () => {
-        expect(sshFailureHint(['Host key verification failed.', 'error Command failed.']).join(' ')).toMatch(/A dependency is fetched over SSH.*yarn add -D "github:owner\/repo#ref"/);
+        expect(sshFailureHint(['Host key verification failed.', 'error Command failed.']).join(' ')).toMatch(/A dependency is fetched over SSH.*yarn add -D "git\+https:\/\/github.com\/owner\/repo.git#ref"/);
         expect(sshFailureHint(['error TS2304: Cannot find name'])).toEqual([]);
     });
 });

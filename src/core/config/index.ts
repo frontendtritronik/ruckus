@@ -102,6 +102,7 @@ export interface RuckusConfig {
     renovateProvider?: string;
     renovateRepoUrl?: string;
     renovate?: RenovateSettings;
+    sonarqube?: { url: string; projectKey: string };
     /** Raw 'rules' block for 'ruckus check convention'; resolve it with resolveRules() */
     rules?: Record<string, unknown>;
 }
@@ -168,6 +169,16 @@ export function loadConfig(): RuckusConfig {
                     for (const problem of problems) logger.warning(`ruckus.json 'renovate': ${problem}`);
                 } else {
                     logger.warning(`Invalid 'renovate' block in ruckus.json. ${problems.join(' ')} Run 'ruckus renovate init' to regenerate it.`);
+                }
+            }
+            if ('sonarqube' in userConfig) {
+                const sonar = userConfig.sonarqube;
+                if (sonar && typeof sonar === 'object' && !Array.isArray(sonar)
+                    && typeof sonar.url === 'string' && /^https?:\/\/[^/]+/i.test(sonar.url)
+                    && typeof sonar.projectKey === 'string' && sonar.projectKey.trim()) {
+                    validatedConfig.sonarqube = { url: sonar.url.replace(/\/+$/, ''), projectKey: sonar.projectKey.trim() };
+                } else {
+                    logger.warning("Invalid 'sonarqube' block in ruckus.json. Run 'ruckus sonarqube init' to configure it.");
                 }
             }
             if ('rules' in userConfig) {
