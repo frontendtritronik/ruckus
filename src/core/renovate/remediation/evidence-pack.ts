@@ -10,7 +10,7 @@
  * Written as remediation/evidence-pack.json (machine-readable, spec 12.2 fields) and
  * remediation/remediation-report.md, and appended to the PR comment.
  */
-import { LockGraph } from '../impact/lockfile';
+import { LockGraph, PackageManager } from '../impact/lockfile';
 import { compareSemver, dependencyPaths, parseSemver } from '../impact/lockfile-diff';
 import { ImpactReport } from '../impact/impact-report';
 import { BaselineCheck, GateDecision, ValidationGateResult, getsNoPullRequest } from '../reporting/status-policy';
@@ -65,7 +65,7 @@ export interface EvidencePack {
      */
     action: 'fix' | 'retry' | 'fix-dev' | 'update-branch';
     reasons: string[];
-    packageManager: 'npm' | 'yarn' | null;
+    packageManager: PackageManager | null;
     packages: AffectedPackage[];
     vulnerabilities: VulnerabilityFix[];
     validation: {
@@ -86,15 +86,16 @@ export function needsRemediation(decision: GateDecision): boolean {
     return getsNoPullRequest(decision);
 }
 
-const ERROR_LINE = /\berror\b|\bERR!|\bFAIL(ED)?\b|✗|×|✖|Cannot find|not found|Unexpected|Expected|TypeError|ReferenceError|SyntaxError|is not (a function|assignable|exported)|has no exported member|does not provide an export|Failed to resolve|Could not resolve|ELIFECYCLE|exit code [1-9]|Host key verification failed|Permission denied \(publickey|Could not read from remote repository/i;
+const ERROR_LINE = /\berror\b|\bERR!|\bERR_PNPM_|\bFAIL(ED)?\b|✗|×|✖|Cannot find|not found|Unexpected|Expected|TypeError|ReferenceError|SyntaxError|is not (a function|assignable|exported)|has no exported member|does not provide an export|Failed to resolve|Could not resolve|ELIFECYCLE|exit code [1-9]|Host key verification failed|Permission denied \(publickey|Could not read from remote repository/i;
 
 const SSH_FAILURE = /Host key verification failed|Permission denied \(publickey|ssh:\/\/|git@[\w.-]+:/;
 
 /** Install failed because a dependency is fetched over SSH: explains why and how to fix it */
-export function sshFailureHint(errorLines: string[] | undefined): string[] {
+export function sshFailureHint(errorLines: string[] | undefined, manager: PackageManager | null = null): string[] {
     if (!errorLines?.some(line => SSH_FAILURE.test(line))) return [];
+    const example = manager === 'pnpm' ? 'pnpm add -D' : manager === 'npm' ? 'npm install -D' : 'yarn add -D';
     return ['**A dependency is fetched over SSH.** The Jenkins agent has no SSH key for that host, so the install fails there (it works on laptops that have one). '
-        + 'Change the dependency to an HTTPS address and commit the lockfile, for example `yarn add -D "git+https://github.com/owner/repo.git#ref"` for a GitHub repository. Yarn v1 can resolve the `github:` shorthand over SSH. '
+        + `Change the dependency to an HTTPS address and commit the lockfile, for example \`${example} "git+https://github.com/owner/repo.git#ref"\` for a GitHub repository.${manager === 'npm' || manager === 'pnpm' ? '' : ' Yarn v1 can resolve the `github:` shorthand over SSH.'} `
         + 'The "Prepare" stage lists every such dependency.', ''];
 }
 const NOISE = /^\s*(at |npm (WARN|notice)|\[exit code)|node_modules[\\/].*\.js:\d+/;
@@ -133,20 +134,27 @@ export function bestFix(installedVersion: string, fixed: string[]): string | nul
     return sameLine ?? above[0] ?? fixed[0] ?? null;
 }
 
-export function vulnerabilityFix(finding: Finding, path: string[], manager: 'npm' | 'yarn' | null): VulnerabilityFix {
+const ADD: Record<PackageManager, string> = { npm: 'npm install', yarn: 'yarn add', pnpm: 'pnpm add' };
+/** Where a transitive version is forced, per package manager */
+const OVERRIDE: Record<PackageManager, string> = {
+    npm: '"overrides" in package.json',
+    yarn: '"resolutions" in package.json',
+    pnpm: '"overrides" in pnpm-workspace.yaml (pnpm 10 and newer) or "pnpm": { "overrides" } in package.json'
+};
+
+export function vulnerabilityFix(finding: Finding, path: string[], manager: PackageManager | null): VulnerabilityFix {
     const fixed = fixedVersions(finding);
     const target = bestFix(finding.installedVersion, fixed);
     const fixedText = target ?? '';
-    const install = manager === 'yarn' ? 'yarn add' : 'npm install';
-    const override = manager === 'yarn' ? '"resolutions"' : '"overrides"';
+    const tool = manager ?? 'npm';
     let suggestion: string;
     if (!fixed.length) {
         suggestion = `No fixed version of ${finding.package} exists yet. Replace or remove the dependency that pulls it in${path.length > 1 ? ` (${path[0]})` : ''}, or wait for a fix; until then this update stays blocked.`;
     } else if (path.length <= 1) {
-        suggestion = `Update ${finding.package} to ${fixedText} or newer: \`${install} ${finding.package}@${fixedText}\`.`;
+        suggestion = `Update ${finding.package} to ${fixedText} or newer: \`${ADD[tool]} ${finding.package}@${fixedText}\`.`;
     } else {
         suggestion = `${finding.package} comes in through ${path.join(' → ')}. Update ${path[0]} to a version that depends on ${finding.package} ${fixedText} or newer, `
-            + `or force the fixed version with ${override} in package.json and run \`${manager === 'yarn' ? 'yarn install' : 'npm install'}\` to regenerate the lockfile.`;
+            + `or force the fixed version with ${OVERRIDE[tool]} and run \`${tool} install\` to regenerate the lockfile.`;
     }
     return {
         id: finding.id,
@@ -171,14 +179,15 @@ export function pathTo(graph: LockGraph | null, packageName: string): string[] {
     return best ?? [];
 }
 
-export function reproduceCommands(branch: string, manager: 'npm' | 'yarn' | null, validation: ValidationGateResult): string[] {
-    const commands = ['git fetch origin', `git checkout ${branch}`, 'git pull'];
-    if (manager === 'yarn') commands.push('yarn install --frozen-lockfile');
-    else commands.push('npm ci');
+const REPRODUCE_INSTALL: Record<PackageManager, string> = { npm: 'npm ci', yarn: 'yarn install --frozen-lockfile', pnpm: 'pnpm install --frozen-lockfile' };
+
+export function reproduceCommands(branch: string, manager: PackageManager | null, validation: ValidationGateResult): string[] {
+    const tool = manager ?? 'npm';
+    const commands = ['git fetch origin', `git checkout ${branch}`, 'git pull', REPRODUCE_INSTALL[tool]];
     const ran = validation.status === 'error' ? [] : validation.ran;
     for (const step of ran) {
         const script = step.match(/ run (\S+)$/)?.[1];
-        if (script) commands.push(manager === 'yarn' ? `yarn run ${script}` : `npm run ${script}`);
+        if (script) commands.push(`${tool} run ${script}`);
     }
     return commands;
 }
@@ -270,7 +279,7 @@ export function renderRemediationReport(pack: EvidencePack, links: RemediationLi
             `${code(pack.validation.failedStep ?? 'The validation')} fails on this branch, and ${code(base.failedStep ?? 'the same check')} fails on the development branch without this update (commit ${code(sha)}). `
             + 'So the failure is not caused by the update, and the update cannot be judged until the development branch passes again.', '',
             'Nothing has to change on this Renovate branch.', '');
-        if (base.errorLines?.length) lines.push('Error lines on the development branch:', '', '```text', ...base.errorLines.map(l => l.replace(/```/g, "'''")), '```', '', ...sshFailureHint(base.errorLines));
+        if (base.errorLines?.length) lines.push('Error lines on the development branch:', '', '```text', ...base.errorLines.map(l => l.replace(/```/g, "'''")), '```', '', ...sshFailureHint(base.errorLines, pack.packageManager));
         lines.push('After the development branch is fixed, this branch still starts from the broken commit, so it has to be brought up to date:', '', ...updateBranchSteps(pack));
         lines.push(...recheck(pack, links));
         return lines.join('\n');
@@ -289,7 +298,7 @@ export function renderRemediationReport(pack: EvidencePack, links: RemediationLi
         lines.push('## What to do: a check could not run', '',
             'Nothing has to change on this branch. A check failed for a reason outside the update:', '',
             ...pack.reasons.map(r => `- ${r}`), '',
-            'Usual causes: Trivy missing on the Jenkins agent or unable to download its database, the Git host or npm registry unreachable, or an expired token. '
+            'Usual causes: Trivy missing on the Jenkins agent or unable to download its database, pnpm or Yarn missing and impossible to install, the Git host or npm registry unreachable, or an expired token. '
             + 'Fix the cause on the agent (or ask the Jenkins administrator); the next run checks the branch again.', '');
         lines.push(...recheck(pack, links));
         return lines.join('\n');
@@ -310,7 +319,7 @@ export function renderRemediationReport(pack: EvidencePack, links: RemediationLi
     if (pack.validation.status === 'failed') {
         lines.push(`### ${++step}. Make ${code(pack.validation.failedStep!)} pass`, '');
         if (pack.validation.errorLines.length) {
-            lines.push('Error lines from the log:', '', '```text', ...pack.validation.errorLines.map(l => l.replace(/```/g, "'''")), '```', '', ...sshFailureHint(pack.validation.errorLines));
+            lines.push('Error lines from the log:', '', '```text', ...pack.validation.errorLines.map(l => l.replace(/```/g, "'''")), '```', '', ...sshFailureHint(pack.validation.errorLines, pack.packageManager));
         } else {
             lines.push('No error lines were recognised; see `validation.log` in the build artifacts.', '');
         }
@@ -332,7 +341,7 @@ export function renderRemediationReport(pack: EvidencePack, links: RemediationLi
     }
 
     lines.push(`### ${++step}. Reproduce and verify locally`, '', '```sh', ...pack.reproduce, '```', '',
-        'Change code or package.json, never the lockfile by hand: let npm or Yarn regenerate it. Do not delete tests or relax security settings to get green.', '');
+        `Change code or package.json, never the lockfile by hand: let ${pack.packageManager === 'pnpm' ? 'pnpm' : 'npm or Yarn'} regenerate it. Do not delete tests or relax security settings to get green.`, '');
     lines.push(`### ${++step}. Push the fix`, '', '```sh',
         'git add -A',
         'git commit -m "fix: <what you changed>"   # with your own Git identity',

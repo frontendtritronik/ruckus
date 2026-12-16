@@ -1,6 +1,6 @@
 /**
  * Commands of the gated Jenkins pipeline (Ruckus Renovate v2):
- *   ruckus renovate prepare    check the agent: Node.js, git, npm, Trivy (downloaded when missing)
+ *   ruckus renovate prepare    check the agent: Node.js, git, npm, Trivy (downloaded when missing), pnpm / Yarn 1 (installed when the project needs one)
  *   ruckus renovate validate   run the three gates on every renovate/* branch, post 'ruckus/*' statuses
  *   ruckus renovate publish    open PRs for fixed branches, label PRs, post the report comments
  *
@@ -21,7 +21,8 @@ import { publishResults } from '../../core/renovate/pipeline/publish';
 import { RepoWorkspace, remoteBranchExists } from '../../core/renovate/pipeline/workspace';
 import { GitHubReleaseSource } from '../../core/renovate/release/github-releases';
 import { TrivyResolution, ensureTrivy } from '../../core/renovate/security/trivy-install';
-import { ProjectCheckRow, checkProject } from '../../core/renovate/pipeline/project-checks';
+import { ProjectCheck, inspectProject } from '../../core/renovate/pipeline/project-checks';
+import { ToolResolution, YARN1_VERSION, describeTool, ensurePnpm, ensureYarn1, pnpmRequirement, writeToolLaunchers } from '../../core/renovate/validation/package-manager-tools';
 import { githubComToken } from './renovate-analyze';
 
 export interface PipelineCliArgs extends PipelineArgs {
@@ -97,10 +98,10 @@ export function describeTrivy(trivy: Extract<TrivyResolution, { ok: true }>): st
 }
 
 /**
- * projectRows: the project checks for 'check', which reads its own clone of the development branch
+ * project: the project checks for 'check', which reads its own clone of the development branch
  * (in Jenkins the workspace is a checkout of it, so the current folder is checked).
  */
-export async function runPrepare(args: PipelineCliArgs, options: { projectRows?: ProjectCheckRow[] } = {}): Promise<number> {
+export async function runPrepare(args: PipelineCliArgs, options: { project?: ProjectCheck } = {}): Promise<number> {
     const machine = args.local ? 'This computer' : 'Agent';
     console.log(`\nChecking ${args.local ? 'this computer' : 'this agent'} for the Ruckus Renovate pipeline:`);
     let ok = true;
@@ -120,7 +121,8 @@ export async function runPrepare(args: PipelineCliArgs, options: { projectRows?:
     const npm = toolVersion('npm --version');
     row(!!npm, 'npm', npm ?? 'not found on PATH');
 
-    const trivy = await ensureTrivy({ workRoot: path.resolve(args.tools ?? args.work ?? '.ruckus'), explicit: args.trivy, log: message => console.log(`   ${message}`) });
+    const toolsRoot = path.resolve(args.tools ?? args.work ?? '.ruckus');
+    const trivy = await ensureTrivy({ workRoot: toolsRoot, explicit: args.trivy, log: message => console.log(`   ${message}`) });
     row(trivy.ok, 'Trivy', trivy.ok ? describeTrivy(trivy) : trivy.error);
 
     // In Jenkins the repository and base branch are known; locally this is skipped without settings
@@ -147,13 +149,36 @@ export async function runPrepare(args: PipelineCliArgs, options: { projectRows?:
 
     // The workspace is a checkout of the development branch: warn about what would fail on every branch
     let warnings = 0;
-    for (const project of options.projectRows ?? checkProject(process.cwd())) {
+    const inspected = options.project ?? inspectProject(process.cwd());
+    for (const project of inspected.rows) {
         if (project.level === 'warning') warnings++;
         console.log(`   [${project.level === 'warning' ? '!' : 'i'}] ${project.name.padEnd(8)} ${project.detail}`);
     }
 
-    const yarn = toolVersion('yarn --version');
-    console.log(`   [i] Yarn     ${yarn ? yarn : 'not installed (Yarn v1 projects use npx yarn@1.22.22)'}`);
+    // pnpm / Yarn 1 for Renovate (from PATH: launchers in <work>/bin) and for install/test/build
+    const manager = inspected.project?.lockfile.manager;
+    const toolOptions = { toolsRoot, log: (message: string) => console.log(`   ${message}`) };
+    let tool: ToolResolution | null = null;
+    if (manager === 'pnpm') {
+        tool = ensurePnpm(pnpmRequirement(inspected.project!.manifest, inspected.project!.lockfile.lockText), toolOptions);
+        row(tool.ok, 'pnpm', tool.ok ? describeTool(tool) : `${tool.error} Renovate cannot update pnpm-lock.yaml without it.`);
+    } else if (manager === 'yarn') {
+        tool = ensureYarn1(toolOptions);
+        if (tool.ok) {
+            row(true, 'Yarn', describeTool(tool));
+        } else {
+            warnings++;
+            console.log(`   [!] Yarn     ${tool.error} Install/test/build uses npx yarn@${YARN1_VERSION}, but Renovate cannot update yarn.lock.`);
+        }
+    } else {
+        const yarn = toolVersion('yarn --version');
+        console.log(`   [i] Yarn     ${yarn ? yarn : 'not installed (Yarn v1 projects use npx yarn@1.22.22)'}`);
+    }
+    try {
+        writeToolLaunchers(path.join(path.resolve(args.work ?? '.ruckus'), 'bin'), tool ? [tool] : []);
+    } catch (error) {
+        row(false, 'Tools', `could not write the launchers for Renovate: ${(error as Error).message}`);
+    }
 
     if (ok && warnings) logger.warning(`${machine} is ready, but read the ${warnings} item(s) marked [!] above.`);
     else if (ok) logger.success(`${machine} is ready.`);
