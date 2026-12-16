@@ -19,6 +19,7 @@ import type {
   UserActionModel,
 } from '../model/test-model.js';
 import { rebaseModuleSpecifier } from '../renderer/import-path.js';
+import { isVisible } from './visibility.js';
 
 export interface IntermediateScenarioPlanResult {
   testFileModel: TestFileModel | null;
@@ -115,8 +116,12 @@ function buildFileImports(
 
   for (const mock of moduleMocks) {
     const names = mock.namedExports.map((e) => e.name);
-    if (names.length > 0) {
-      imports.push({ from: mock.modulePath, named: names });
+    if (names.length > 0 || mock.defaultExport) {
+      imports.push({
+        from: mock.modulePath,
+        named: names.length > 0 ? names : undefined,
+        defaultImport: mock.defaultExport?.name,
+      });
     }
   }
 
@@ -130,6 +135,9 @@ function buildModuleMocks(component: ComponentModel, testFilePath?: string): Mod
       .filter((dep): dep is string => Boolean(dep))
   );
 
+  const kindOf = (specifier: string): 'async-fn' | 'hook' | 'fn' =>
+    asyncDeps.has(specifier) ? 'async-fn' : /^use[A-Z]/.test(specifier) ? 'hook' : 'fn';
+
   return component.dependencies
     .filter((dep) => dep.specifiers.length > 0)
     .map((dep) => ({
@@ -137,14 +145,13 @@ function buildModuleMocks(component: ComponentModel, testFilePath?: string): Mod
       modulePath: testFilePath
         ? rebaseModuleSpecifier(dep.source, component.sourcePath, testFilePath)
         : dep.source,
-      namedExports: dep.specifiers.map((specifier) => ({
-        name: specifier,
-        kind: asyncDeps.has(specifier)
-          ? 'async-fn'
-          : /^use[A-Z]/.test(specifier)
-            ? 'hook'
-            : 'fn',
-      })),
+      namedExports: dep.specifiers
+        .filter((specifier) => specifier !== dep.defaultSpecifier)
+        .map((specifier) => ({ name: specifier, kind: kindOf(specifier) })),
+      // `import api from './api'` needs `default` in the mock factory, not a named `api`
+      defaultExport: dep.defaultSpecifier
+        ? { name: dep.defaultSpecifier, kind: kindOf(dep.defaultSpecifier) }
+        : undefined,
     }));
 }
 
@@ -704,10 +711,7 @@ export function isRenderedWith(
   component: ComponentModel,
   providedProps: GeneratedPropValue[]
 ): boolean {
-  if (!visibleWhen) return true;
-  if (!component.props.some((p) => p.name === visibleWhen)) return false;
-  const value = providedProps.find((p) => p.name === visibleWhen)?.expression;
-  return value !== undefined && !['false', '""', 'undefined', 'null', '0'].includes(value);
+  return isVisible(visibleWhen, component, providedProps);
 }
 
 export function buildRequiredPropsAndArrangement(

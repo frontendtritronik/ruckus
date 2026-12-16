@@ -61,6 +61,14 @@ export function renderVitestFile(model: TestFileModel): string {
     lines.push('');
   }
 
+  if (model.wrappers?.some((w) => w.kind === 'memory-router' && w.observeLocation)) {
+    // Every path other than the component's renders this, so tests can read where they ended up
+    lines.push('  function LocationProbe() {');
+    lines.push('    return <output data-testid="ruckus-location">{useLocation().pathname}</output>;');
+    lines.push('  }');
+    lines.push('');
+  }
+
   if (hasWrappers) {
     lines.push(...renderProviderHelper(model.wrappers!, Boolean(model.asyncRender)));
     lines.push('');
@@ -120,6 +128,8 @@ function mergeImports(imports: ImportModel[]): ImportModel[] {
   }));
 }
 
+const WAIT_FOR_ASSERTIONS = new Set<string>(['async-called-times', 'async-called-with', 'router-path']);
+
 function renderHeaderImports(model: TestFileModel): string[] {
   const vitestImports = new Set<string>(['describe', 'it', 'expect']);
   for (const imp of model.imports) {
@@ -136,7 +146,7 @@ function renderHeaderImports(model: TestFileModel): string[] {
         (sc.mockOverrides && sc.mockOverrides.length > 0) ||
         sc.props.some((p) => p.isMockFn) ||
         sc.arrangement.some((a) => a.statement.includes('vi.')) ||
-        sc.assertions.some((a) => a.kind === 'called' || a.kind === 'called-with')
+        sc.assertions.some((a) => a.kind === 'called' || a.kind === 'called-with' || a.kind === 'async-called-with')
     );
 
   if (needsVi) {
@@ -161,7 +171,7 @@ function renderHeaderImports(model: TestFileModel): string[] {
   }
 
   const needsWaitFor = model.scenarios.some((sc) =>
-    sc.assertions.some((a) => a.kind === 'async-called-times')
+    sc.assertions.some((a) => WAIT_FOR_ASSERTIONS.has(a.kind))
   );
   if (needsWaitFor) {
     rtlImports.add('waitFor');
@@ -206,6 +216,7 @@ function renderModuleMock(mock: ModuleMockModel): string[] {
       : 'vi.fn()';
     return `  ${exp.name}: ${fnInit},`;
   });
+  if (mock.defaultExport) exportLines.push('  default: vi.fn(),');
 
   if (mock.partial) {
     const mod = singleQuote(mock.modulePath);
@@ -261,12 +272,17 @@ function renderProviderHelper(wrappers: TestWrapperModel[], asyncRender: boolean
   const extras: string[] = [];
 
   if (tanstackRouter) {
-    const entries = JSON.stringify(tanstackRouter.initialEntries ?? ['/']);
+    const componentPath = tanstackRouter.componentPath ?? '/';
+    const entries = JSON.stringify(tanstackRouter.initialEntries ?? [componentPath]);
     lines.push('    const rootRoute = createRootRoute();');
     lines.push('    const routeTree = rootRoute.addChildren([');
     lines.push(
-      `      createRoute({ getParentRoute: () => rootRoute, path: '/', component: () => ${ui} }),`
+      `      createRoute({ getParentRoute: () => rootRoute, path: ${singleQuote(componentPath)}, component: () => ${ui} }),`
     );
+    if (componentPath !== '/') {
+      // Navigation targets render nothing; tests read router.state.location
+      lines.push("      createRoute({ getParentRoute: () => rootRoute, path: '/', component: () => null }),");
+    }
     lines.push(
       "      createRoute({ getParentRoute: () => rootRoute, path: '$', component: () => null }),"
     );
@@ -279,8 +295,17 @@ function renderProviderHelper(wrappers: TestWrapperModel[], asyncRender: boolean
     tree = '<RouterProvider router={router} />';
     extras.push('router');
   } else if (memoryRouter) {
-    const entries = JSON.stringify(memoryRouter.initialEntries ?? ['/']);
-    tree = `<MemoryRouter initialEntries={${entries}}>${tree}</MemoryRouter>`;
+    const componentPath = memoryRouter.componentPath ?? '/';
+    const entries = JSON.stringify(memoryRouter.initialEntries ?? [componentPath]);
+    if (memoryRouter.observeLocation) {
+      tree =
+        `<MemoryRouter initialEntries={${entries}}><Routes>` +
+        `<Route path=${JSON.stringify(componentPath)} element={${ui}} />` +
+        `<Route path="*" element={<LocationProbe />} />` +
+        `</Routes></MemoryRouter>`;
+    } else {
+      tree = `<MemoryRouter initialEntries={${entries}}>${tree}</MemoryRouter>`;
+    }
   }
 
   if (hasQuery) {
@@ -351,7 +376,8 @@ function renderScenario(
   const jsxTag = jsxProps.length > 0 ? `<${componentName} ${jsxProps} />` : `<${componentName} />`;
   const renderFn = useProviderWrapper ? 'renderWithProviders' : 'render';
   const awaitPrefix = useProviderWrapper && asyncRender ? 'await ' : '';
-  lines.push(`    ${awaitPrefix}${renderFn}(${jsxTag});`);
+  const capture = scenario.renderResult?.length ? `const { ${scenario.renderResult.join(', ')} } = ` : '';
+  lines.push(`    ${capture}${awaitPrefix}${renderFn}(${jsxTag});`);
 
   // Act: user interactions
   if (scenario.actions.length > 0) {
@@ -447,6 +473,21 @@ function renderAssertion(assertion: AssertionModel): string {
       return `await waitFor(() => expect(${assertion.target}).toHaveBeenCalledTimes(${assertion.count ?? 1}));`;
     case 'called-with':
       return `expect(${assertion.target}).toHaveBeenCalledWith(${(assertion.expectedArgs ?? []).join(', ')});`;
+    case 'async-called-with':
+      return `await waitFor(() => expect(${assertion.target}).toHaveBeenCalledWith(${(assertion.expectedArgs ?? []).join(', ')}));`;
+    case 'last-called-with':
+      return `expect(${assertion.target}).toHaveBeenLastCalledWith(${(assertion.expectedArgs ?? []).join(', ')});`;
+    case 'not-called':
+      return `expect(${assertion.target}).not.toHaveBeenCalled();`;
+    case 'some-text':
+      return `expect(screen.getAllByText(${target})[0]).toBeInTheDocument();`;
+    case 'async-some-text':
+      return `expect((await screen.findAllByText(${target}))[0]).toBeInTheDocument();`;
+    case 'router-path':
+      return `await waitFor(() => expect(router.state.location.pathname).toBe(${target}));`;
+    case 'location-path':
+      // Exact pathname: toHaveTextContent('/') alone would match any path
+      return `expect(await screen.findByTestId('ruckus-location')).toHaveTextContent(/^${assertion.target.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$/);`;
     case 'disabled':
       return `expect(screen.getByRole('button', { name: ${target} })).toBeDisabled();`;
     case 'enabled':

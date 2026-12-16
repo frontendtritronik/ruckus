@@ -4,25 +4,35 @@ import type { TestProviderDefinition } from '../config/test-providers.js';
 import type {
   ComponentModel,
   DependencyModel,
+  DataConstraint,
+  DescendantHookModel,
+  FixtureModel,
+  NavigationModel,
   HookBindingKind,
   HookBindingModel,
   ProviderKind,
   ProviderRequirementModel,
 } from '../model/component-model.js';
 import type { Diagnostic } from '../model/diagnostic.js';
-import { runtimeSpecifiers, type ComponentFunction } from './core/ast-utils.js';
-import { locateExportedComponent } from './core/component-locator.js';
+import { isAssetModule, runtimeSpecifiers, type ComponentFunction } from './core/ast-utils.js';
+import { compoundPartDiagnostic, locateExportedComponent } from './core/component-locator.js';
 import { collectLocalTypeShapes, extractShapedProps } from './core/props.js';
 import { analyzeJsxTree, analyzeStateAndAsync } from './core/rich-analysis.js';
 import {
   analyzeHookModule,
   collectImportMap,
+  parseModule,
   findRequestFunctionNames,
   resolveRequestFunctions,
   type HookModuleAnalysis,
   type ImportedBinding,
 } from './hook-module-analyzer.js';
 import { resolveLocalModule } from './module-resolver.js';
+import { analyzeNavigations } from './navigation-analysis.js';
+import { TypeFixtures } from './type-fixtures.js';
+import { analyzeResultFlow } from './hook-module-analyzer.js';
+import { satisfiesConstraints, describeConstraints } from './core/fixture-value.js';
+import type { DeclaredFixtures } from '../config/test-fixtures.js';
 
 /**
  * Advanced policy: everything Intermediate analyzes (same shared core, nothing rejected
@@ -79,6 +89,8 @@ const STORE_OR_SESSION_HOOK_PATTERN = /^use[A-Z]\w*(?:Store|Session|Auth|Context
 export interface AdvancedAnalyzerOptions {
   /** Providers declared in ruckus.json `testProviders`; they take precedence over built-in handling. */
   testProviders?: TestProviderDefinition[];
+  /** Data fixtures declared in ruckus.json `fixtures`; they take precedence over type-built ones. */
+  fixtures?: DeclaredFixtures;
 }
 
 export function analyzeAdvancedComponent(
@@ -134,6 +146,9 @@ export function analyzeAdvancedComponent(
     };
   }
 
+  const compoundPart = compoundPartDiagnostic(sourceFile, component);
+  if (compoundPart) diagnostics.push(compoundPart);
+
   const props = extractShapedProps(component.node, localTypes, (name, typeText) =>
     diagnostics.push({
       code: 'UNSUPPORTED_PROP_ADVANCED',
@@ -178,6 +193,16 @@ export function analyzeAdvancedComponent(
     }
   );
 
+  const navigations = analyzeNavigations(component.node, hookBindings);
+  attachFixtures(sourcePath, hookBindings, navigations, options.fixtures ?? {});
+
+  const descendants = collectDescendants(
+    sourceFile,
+    component.node,
+    importMap,
+    options.testProviders ?? []
+  );
+
   return {
     name: component.name,
     sourcePath,
@@ -195,7 +220,183 @@ export function analyzeAdvancedComponent(
     hookBindings,
     asyncFlows,
     diagnostics,
+    descendantHooks: descendants.hooks,
+    descendantProviderRequirements: descendants.providerRequirements,
+    navigations: navigations.length > 0 ? navigations : undefined,
   };
+}
+
+function declared(fixtures: DeclaredFixtures, name: string): FixtureModel | undefined {
+  if (!(name in fixtures)) return undefined;
+  const value = fixtures[name];
+  return { value, source: 'config', nonNullable: value !== null && value !== undefined };
+}
+
+/**
+ * Sample data for success, empty and navigation scenarios: what each query/mutation hook
+ * returns (unit) and what each request function resolves to (integration). ruckus.json
+ * "fixtures" first, then the TypeScript types.
+ */
+function attachFixtures(
+  componentFile: string,
+  bindings: HookBindingModel[],
+  navigations: NavigationModel[],
+  fixtures: DeclaredFixtures
+): void {
+  const serverState = bindings.filter((b) => b.kind === 'query' || b.kind === 'mutation');
+  if (serverState.length === 0) return;
+  const types = new TypeFixtures(componentFile);
+
+  const hookData = (b: HookBindingModel, constraints: DataConstraint[] = []): FixtureModel => {
+    const integ = b.integration;
+    const fromConfig =
+      declared(fixtures, b.hookName) ??
+      (integ?.passthrough && integ.networkBoundaries.length === 1
+        ? declared(fixtures, integ.networkBoundaries[0]!.exportName)
+        : undefined);
+    if (fromConfig) return fromConfig;
+    if (integ?.moduleKind === 'server-state' && integ.moduleFile) {
+      return types.hookData(integ.moduleFile, b.importedName ?? b.hookName, constraints);
+    }
+    if (b.callSpan) return types.callDataAt(componentFile, b.callSpan[0], b.callSpan[1], `${b.hookName}(…)`, constraints);
+    return { unavailable: `"${b.hookName}" could not be followed to its request.` };
+  };
+
+  for (const b of serverState) {
+    b.dataFixture = hookData(b);
+    for (const ref of b.integration?.networkBoundaries ?? []) {
+      ref.response = declared(fixtures, ref.exportName) ?? types.functionResult(ref.moduleFile, ref.exportName);
+    }
+  }
+
+  for (const nav of navigations) {
+    const after = nav.afterMutation;
+    if (!after) continue;
+    const b = bindings.find((x) => x.hookName === after.hookName);
+    if (!b) continue;
+    const condition = describeConstraints(after.via === 'onSuccess' ? 'data' : 'result', after.constraints);
+
+    const data = hookData(b, after.constraints);
+    after.data =
+      data.value !== undefined && data.source === 'config' && !satisfiesConstraints(data.value, after.constraints)
+        ? { unavailable: `the declared fixture for "${b.hookName}" does not satisfy ${condition}.` }
+        : data;
+
+    const refs = b.integration?.networkBoundaries ?? [];
+    if (refs.length !== 1) {
+      after.response = { unavailable: `"${b.hookName}" does not call exactly one request function.` };
+      continue;
+    }
+    const ref = refs[0]!;
+    const fromConfig = declared(fixtures, ref.exportName);
+    if (b.integration?.passthrough) {
+      after.response = fromConfig
+        ? satisfiesConstraints(fromConfig.value, after.constraints)
+          ? fromConfig
+          : { unavailable: `the declared fixture for "${ref.exportName}" does not satisfy ${condition}.` }
+        : types.functionResult(ref.moduleFile, ref.exportName, after.constraints);
+    } else if (fromConfig) {
+      // The developer's response is trusted to be the one that reaches the navigation
+      after.response = fromConfig;
+    } else {
+      after.response = {
+        unavailable: `the result of ${ref.exportName} passes through ${b.integration?.transformedBy ?? 'a transform'} before the component sees it, so no response can be chosen that leads to ${nav.callText}${condition ? ` (when ${condition})` : ''}. Declare one in ruckus.json "fixtures" under "${ref.exportName}".`,
+      };
+    }
+  }
+}
+
+const MAX_DESCENDANT_DEPTH = 4;
+const MAX_DESCENDANT_FILES = 40;
+
+/**
+ * Child components the target renders (`<TwoFactorToggle />`, `<Dialog.Root>`), followed
+ * through project imports a few levels down. Their hooks run inside the target's test, so
+ * unit tests must mock them and integration tests must provide for them. Whole child files
+ * are scanned: a file's other components are often rendered by the ones that are used.
+ */
+function collectDescendants(
+  targetFile: ts.SourceFile,
+  targetNode: ComponentFunction,
+  targetImports: Map<string, ImportedBinding>,
+  testProviders: TestProviderDefinition[]
+): { hooks: DescendantHookModel[]; providerRequirements: ProviderRequirementModel[] } {
+  const hooks: DescendantHookModel[] = [];
+  const providerRequirements: ProviderRequirementModel[] = [];
+  const visited = new Set<string>([path.resolve(targetFile.fileName)]);
+  const queue: Array<{ file: string; root: ts.Node; imports: Map<string, ImportedBinding>; depth: number }> = [
+    { file: targetFile.fileName, root: targetNode, imports: targetImports, depth: 0 },
+  ];
+
+  while (queue.length > 0) {
+    const { file, root, imports, depth } = queue.shift()!;
+    if (depth >= MAX_DESCENDANT_DEPTH) continue;
+
+    for (const tag of renderedComponentTags(root)) {
+      const imported = imports.get(tag);
+      if (!imported || isAssetModule(imported.source)) continue;
+      const childFile = resolveLocalModule(imported.source, file);
+      if (!childFile || visited.has(childFile) || visited.size > MAX_DESCENDANT_FILES) continue;
+      visited.add(childFile);
+      const childSf = parseModule(childFile);
+      if (!childSf) continue;
+
+      const childImportMap = collectImportMap(childSf);
+      const childImports = analyzeAdvancedImports(childSf, childImportMap, testProviders);
+      providerRequirements.push(...childImports.providerRequirements);
+
+      const bound = collectHookBindings(childSf, childImports.hookSourceMap, childImportMap, childFile);
+      for (const [hookName, info] of childImports.hookSourceMap) {
+        // Every call of the hook in the file, merged; a hook called without assignment still counts
+        const calls = bound.filter((b) => b.hookName === hookName);
+        const binding: HookBindingModel = calls[0] ?? bindingFromImport(hookName, info);
+        const destructured = new Set(calls.flatMap((b) => b.destructuredProps ?? []));
+        if (destructured.size > 0) binding.destructuredProps = [...destructured];
+        const sibling = childImports.dependencies.find((d) => d.source === info.source);
+        hooks.push({
+          ...binding,
+          fromFile: childFile,
+          moduleFile: info.moduleAnalysis?.moduleFile ?? resolveLocalModule(info.source, childFile),
+          siblingSpecifiers: sibling?.specifiers ?? [hookName],
+          exportName: childImportMap.get(hookName)?.importedName ?? hookName,
+        });
+      }
+
+      queue.push({ file: childFile, root: childSf, imports: childImportMap, depth: depth + 1 });
+    }
+  }
+  return { hooks, providerRequirements };
+}
+
+/** JSX tag names that refer to components (`Foo`, root `Dialog` of `Dialog.Content`). */
+function renderedComponentTags(root: ts.Node): Set<string> {
+  const tags = new Set<string>();
+  const walk = (node: ts.Node): void => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const name = node.tagName.getText().split('.')[0]!;
+      if (/^[A-Z]/.test(name)) tags.add(name);
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(root);
+  return tags;
+}
+
+function bindingFromImport(hookName: string, info: HookImportInfo): HookBindingModel {
+  const binding: HookBindingModel = { hookName, source: info.source, kind: info.kind };
+  if (info.customProvider) binding.customProvider = info.customProvider;
+  const m = info.moduleAnalysis;
+  binding.integration = m
+    ? {
+        moduleFile: m.moduleFile,
+        moduleKind: m.kind,
+        networkBoundaries: m.networkBoundaries,
+        storeResetExport: m.storeResetExport,
+        initialState: m.initialState,
+        unresolvedReason: m.unresolvedReason,
+      }
+    : { moduleKind: 'package', networkBoundaries: [] };
+  return binding;
 }
 
 interface HookImportInfo {
@@ -341,7 +542,7 @@ function analyzeAdvancedImports(
       if (hooks.length > 0) unregisteredPackageHooks.push({ source, hooks });
       continue;
     }
-    dependencies.push({ source, specifiers, supportedInBasic: false, local: true });
+    dependencies.push({ source, specifiers, supportedInBasic: false, local: true, resolvedFile: localFile });
 
     for (const spec of specifiers) {
       if (!/^use[A-Z]/.test(spec)) continue;
@@ -412,7 +613,7 @@ function matchTestProvider(
  * for every classified hook, with integration information attached.
  */
 function collectHookBindings(
-  fnNode: ComponentFunction,
+  root: ComponentFunction | ts.SourceFile,
   hookSourceMap: Map<string, HookImportInfo>,
   componentImportMap: Map<string, ImportedBinding>,
   componentFile: string
@@ -435,8 +636,13 @@ function collectHookBindings(
             moduleKind: m.kind,
             networkBoundaries: m.networkBoundaries,
             storeResetExport: m.storeResetExport,
+            initialState: m.initialState,
             unresolvedReason: m.unresolvedReason,
+            passthrough: m.passthrough,
+            transformedBy: m.transformedBy,
           };
+          const imported = componentImportMap.get(callee);
+          if (imported && imported.importedName !== callee) binding.importedName = imported.importedName;
         } else {
           binding.integration = { moduleKind: 'package', networkBoundaries: [] };
           // Direct useQuery({ queryFn }) / useMutation({ mutationFn }) in the component
@@ -449,6 +655,9 @@ function collectHookBindings(
               callee
             );
             binding.integration.networkBoundaries = boundaries;
+            const flow = analyzeResultFlow(call);
+            binding.integration.passthrough = flow.passthrough;
+            binding.integration.transformedBy = flow.transformedBy;
             if (boundaries.length === 0) {
               binding.integration.unresolvedReason =
                 unresolved.length > 0
@@ -461,9 +670,40 @@ function collectHookBindings(
         if (ts.isIdentifier(node.name)) {
           binding.assignedVar = node.name.text;
         } else if (ts.isObjectBindingPattern(node.name)) {
-          binding.destructuredProps = node.name.elements
-            .map((el) => (ts.isIdentifier(el.name) ? el.name.text : undefined))
-            .filter((n): n is string => Boolean(n));
+          binding.destructuredProps = [];
+          for (const el of node.name.elements) {
+            if (!ts.isIdentifier(el.name)) continue;
+            binding.destructuredProps.push(el.name.text);
+            if (el.propertyName && ts.isIdentifier(el.propertyName)) {
+              binding.destructuredFields = { ...binding.destructuredFields, [el.name.text]: el.propertyName.text };
+            }
+          }
+        }
+        binding.callSpan = [call.getStart(), call.end];
+        // useTasksQuery({ enabled: !!profile }) / useQuery({ …, enabled: !!profile })
+        const opts = call.arguments[0];
+        if (opts && ts.isObjectLiteralExpression(opts)) {
+          const enabled = opts.properties.find(
+            (p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name.getText() === 'enabled'
+          );
+          if (enabled) {
+            binding.enabledExpression = ts.isPropertyAssignment(enabled)
+              ? enabled.initializer.getText()
+              : (enabled as ts.ShorthandPropertyAssignment).name.getText();
+          }
+        }
+        // const status = useStore((s) => s.status)
+        const selector = call.arguments[0];
+        if (
+          selector &&
+          ts.isArrowFunction(selector) &&
+          selector.parameters.length === 1 &&
+          ts.isIdentifier(selector.parameters[0]!.name) &&
+          ts.isPropertyAccessExpression(selector.body) &&
+          ts.isIdentifier(selector.body.expression) &&
+          selector.body.expression.text === (selector.parameters[0]!.name as ts.Identifier).text
+        ) {
+          binding.selectorField = selector.body.name.text;
         }
 
         hookBindings.push(binding);
@@ -472,6 +712,7 @@ function collectHookBindings(
     ts.forEachChild(node, visit);
   };
 
-  if (fnNode.body) visit(fnNode.body);
+  if (ts.isSourceFile(root)) visit(root);
+  else if (root.body) visit(root.body);
   return hookBindings;
 }

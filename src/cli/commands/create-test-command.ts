@@ -18,6 +18,7 @@ import { analyzeAdvancedComponent } from '../../analyzer/advanced-analyzer.js';
 import { planAdvancedIntegrationScenarios } from '../../scenarios/advanced-integration-scenarios.js';
 import type { Diagnostic } from '../../model/diagnostic.js';
 import { loadTestProviders, type TestProviderDefinition } from '../../config/test-providers.js';
+import { loadDeclaredFixtures, type DeclaredFixtures } from '../../config/test-fixtures.js';
 import * as path from 'node:path';
 
 export interface CreateTestOptions {
@@ -125,6 +126,7 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
 
   // Providers declared by the developer: only Advanced mode plans providers
   let testProviders: TestProviderDefinition[] = [];
+  let fixtures: DeclaredFixtures = {};
   if (mode === 'advanced') {
     const configPath = options.configPath ?? path.join(process.cwd(), 'ruckus.json');
     const loaded = loadTestProviders(configPath);
@@ -138,11 +140,22 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
       };
     }
     testProviders = loaded.providers;
+    const declared = loadDeclaredFixtures(configPath);
+    if (declared.diagnostics.length > 0) {
+      return {
+        exitCode: 1,
+        output: [
+          `Invalid "fixtures" in ${configPath}:`,
+          ...declared.diagnostics.map((d) => `- [${d.code}] ${d.message}`),
+        ].join('\n'),
+      };
+    }
+    fixtures = declared.fixtures;
   }
 
   const componentModel =
     mode === 'advanced'
-      ? analyzeAdvancedComponent(parsed.sourceFile, { testProviders })
+      ? analyzeAdvancedComponent(parsed.sourceFile, { testProviders, fixtures })
       : mode === 'intermediate'
         ? analyzeIntermediateComponent(parsed.sourceFile)
         : analyzeBasicComponent(parsed.sourceFile);

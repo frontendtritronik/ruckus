@@ -10,7 +10,7 @@ import type {
 } from '../model/component-model.js';
 import { createDiagnostic, type Diagnostic } from '../model/diagnostic.js';
 import { getJsxTagName, type ComponentFunction } from './core/ast-utils.js';
-import { locateExportedComponent } from './core/component-locator.js';
+import { compoundPartDiagnostic, locateExportedComponent } from './core/component-locator.js';
 import { classifyPropSyntax, resolvePropsTypeMembers } from './core/props.js';
 
 /**
@@ -36,6 +36,8 @@ export function analyzeBasicComponent(sourceFile: ts.SourceFile): ComponentModel
     );
     return emptyModel(sourceFile.fileName, dependencies, diagnostics);
   }
+  const compoundPart = compoundPartDiagnostic(sourceFile, component);
+  if (compoundPart) diagnostics.push(compoundPart);
 
   const props = extractBasicProps(component.node, sourceFile, diagnostics);
 

@@ -5,6 +5,7 @@ import type {
   ModuleMockModel,
   SetupModel,
   TestFileModel,
+  SkippedScenarioModel,
   TestScenarioModel,
   TestWrapperModel,
 } from '../model/test-model.js';
@@ -14,8 +15,11 @@ import {
   buildRequiredPropsAndArrangement,
 } from './intermediate-scenarios.js';
 import { buildSubmitActions } from './shared.js';
-import { rebaseModuleSpecifier } from '../renderer/import-path.js';
+import { rebaseModuleSpecifier, resolveComponentImportPath } from '../renderer/import-path.js';
 import { unitDefaultFor } from '../config/test-providers.js';
+import { dropCoveredSkips, isVisible, pickVisibleHeading, unitHookEnv, withRenderEnv } from './visibility.js';
+import { addUnitDataScenarios } from './unit-data-scenarios.js';
+import { fixtureCode } from '../analyzer/core/fixture-value.js';
 
 export interface AdvancedScenarioPlanResult {
   testFileModel: TestFileModel | null;
@@ -77,6 +81,44 @@ export function planAdvancedScenarios(
     });
   }
 
+  // Hooks of rendered child components run inside this test too: mock them with the same
+  // defaults (never overridden, so they are neither imported nor re-applied per test).
+  // A module the component already mocks is extended rather than mocked twice.
+  const fileToKey = new Map<string, string>();
+  for (const dep of component.dependencies) if (dep.resolvedFile) fileToKey.set(dep.resolvedFile, dep.source);
+  for (const b of hookBindings) {
+    if (b.integration?.moduleFile && !fileToKey.has(b.integration.moduleFile)) {
+      fileToKey.set(b.integration.moduleFile, b.source);
+    }
+  }
+  const absoluteKeys = new Map<string, string>(); // key → project file, for child-only modules
+  const childImports = new Map<string, Set<string>>();
+  const childOnly = new Set<string>(); // `${key}\0${name}`
+  for (const child of component.descendantHooks ?? []) {
+    if (child.source === 'react') continue;
+    if (child.kind === 'custom' && !child.customProvider) continue;
+    let key = child.source;
+    if (child.moduleFile) {
+      key = fileToKey.get(child.moduleFile) ?? `\0${child.moduleFile}`;
+      if (key.startsWith('\0')) absoluteKeys.set(key, child.moduleFile);
+    }
+    const names = childImports.get(key) ?? new Set<string>();
+    child.siblingSpecifiers.forEach((s) => names.add(s));
+    childImports.set(key, names);
+
+    const existing = mocksByModule.get(key)?.some((e) => e.name === child.exportName);
+    if (existing) continue;
+    childOnly.add(`${key}\0${child.exportName}`);
+    addMock(key, {
+      name: child.exportName,
+      kind: 'hook',
+      defaultReturnExpression:
+        child.kind === 'custom'
+          ? (unitDefaultFor(child.customProvider!, child.exportName) ?? '{}')
+          : buildDefaultHookReturn(child),
+    });
+  }
+
   // Service functions awaited by handlers/effects (not hooks): Intermediate-style async flows
   const serviceFlows = component.asyncFlows.filter(
     (f) =>
@@ -101,19 +143,33 @@ export function planAdvancedScenarios(
   ];
   const setup: SetupModel[] = [];
 
+  const testImported = new Set<string>(); // `${modulePath}\0${name}` the test imports
   for (const [modulePath, namedExports] of mocksByModule.entries()) {
-    const importedFromModule =
-      component.dependencies.find((d) => d.source === modulePath)?.specifiers ?? [];
-    // Keep the real module when the component also uses exports that are not mocked
+    const importedFromModule = [
+      ...(component.dependencies.find((d) => d.source === modulePath)?.specifiers ?? []),
+      ...(childImports.get(modulePath) ?? []),
+    ];
+    // Keep the real module when the component or a child also uses exports that are not mocked
     const keepsOtherExports = importedFromModule.some(
       (s) => !namedExports.some((e) => e.name === s)
     );
     // vi.mock resolves relative to the test file, which may live elsewhere (--output)
-    const fromTest = testFilePath
-      ? rebaseModuleSpecifier(modulePath, component.sourcePath, testFilePath)
-      : modulePath;
+    const absolute = absoluteKeys.get(modulePath);
+    let fromTest: string;
+    if (absolute) {
+      if (!testFilePath) continue;
+      fromTest = resolveComponentImportPath(testFilePath, absolute);
+    } else {
+      fromTest = testFilePath
+        ? rebaseModuleSpecifier(modulePath, component.sourcePath, testFilePath)
+        : modulePath;
+    }
     moduleMocks.push({ modulePath: fromTest, namedExports, partial: keepsOtherExports || undefined });
-    imports.push({ from: fromTest, named: namedExports.map((e) => e.name) });
+    const named = namedExports
+      .filter((e) => !childOnly.has(`${modulePath}\0${e.name}`))
+      .map((e) => e.name);
+    named.forEach((n) => testImported.add(`${fromTest}\0${n}`));
+    if (named.length > 0) imports.push({ from: fromTest, named });
   }
 
   if (moduleMocks.length > 0) {
@@ -121,6 +177,7 @@ export function planAdvancedScenarios(
     // Per-test overrides must not leak: restore every mock to its default before each test
     for (const mock of moduleMocks) {
       for (const exp of mock.namedExports) {
+        if (!testImported.has(`${mock.modulePath}\0${exp.name}`)) continue;
         setup.push({
           statement: exp.defaultReturnExpression
             ? `vi.mocked(${exp.name}).mockReturnValue((${exp.defaultReturnExpression}) as any);`
@@ -133,17 +190,35 @@ export function planAdvancedScenarios(
   // Form context (react-hook-form) is local UI state, not an external dependency: the
   // component is rendered inside a real <FormProvider> instead of mocking the hooks.
   const wrappers: TestWrapperModel[] = [];
-  if ((component.providerRequirements ?? []).some((p) => p.kind === 'form')) {
+  if (
+    [...(component.providerRequirements ?? []), ...(component.descendantProviderRequirements ?? [])].some(
+      (p) => p.kind === 'form'
+    )
+  ) {
     wrappers.push({ kind: 'form-provider' });
     imports.push({ from: 'react-hook-form', named: ['FormProvider', 'useForm'] });
   }
 
   // 2. Scenarios ---------------------------------------------------------------
+  // What is on screen follows from the mocked defaults: `if (isLoading) return …` guards
+  // and `{error && …}` branches are evaluated against them.
+  const view = withRenderEnv(
+    component,
+    unitHookEnv(hookBindings, (b) =>
+      b.kind === 'custom'
+        ? b.customProvider
+          ? (unitDefaultFor(b.customProvider, b.hookName) ?? '{}')
+          : undefined
+        : buildDefaultHookReturn(b)
+    )
+  );
   const scenarios: TestScenarioModel[] = [];
-  addBaselineHeadingScenario(component, scenarios);
-  addIntermediateCoreScenarios(component, scenarios);
-  addMutationScenarios(component, hookBindings, scenarios);
+  const skipped: SkippedScenarioModel[] = [];
+  addBaselineHeadingScenario(view, scenarios, skipped);
+  addIntermediateCoreScenarios(view, scenarios);
+  addMutationScenarios(view, hookBindings, scenarios);
   addQueryScenarios(component, hookBindings, scenarios);
+  addUnitDataScenarios(view, hookBindings, scenarios, skipped);
   if (mockedServiceFlows.length > 0) {
     addAsyncFlowScenarios({ ...component, asyncFlows: mockedServiceFlows }, moduleMocks, scenarios);
   }
@@ -170,6 +245,7 @@ export function planAdvancedScenarios(
       diagnostics,
       moduleMocks,
       wrappers: wrappers.length > 0 ? wrappers : undefined,
+      skipped: dropCoveredSkips(skipped, scenarios).length > 0 ? dropCoveredSkips(skipped, scenarios) : undefined,
     },
     diagnostics,
   };
@@ -190,12 +266,17 @@ function buildDefaultHookReturn(binding: HookBindingModel): string {
     case 'mutation':
       return MUTATION_DEFAULT;
     case 'query':
-      return QUERY_DEFAULT;
+      // A type-correct sample of the hook's data when one could be built
+      return binding.dataFixture?.value !== undefined
+        ? `{ data: ${fixtureCode(binding.dataFixture.value)}, isLoading: false, isError: false, error: null, refetch: vi.fn() }`
+        : QUERY_DEFAULT;
     case 'i18n':
       return I18N_DEFAULT;
     case 'session':
     case 'store': {
-      const fields = (binding.destructuredProps ?? []).map((prop) => {
+      // Keyed by the field read (`{ data: profile }` reads `data`)
+      const read = (binding.destructuredProps ?? []).map((local) => binding.destructuredFields?.[local] ?? local);
+      const fields = read.map((prop) => {
         if (/^(status|state|mode)$/i.test(prop)) return `${prop}: 'idle'`;
         if (/^(mfaPending|user|data|error)$/i.test(prop)) return `${prop}: null`;
         if (/^(is|has)[A-Z]/.test(prop)) return `${prop}: false`;
@@ -210,20 +291,27 @@ function buildDefaultHookReturn(binding: HookBindingModel): string {
 
 function addBaselineHeadingScenario(
   component: ComponentModel,
-  scenarios: TestScenarioModel[]
+  scenarios: TestScenarioModel[],
+  skipped: SkippedScenarioModel[]
 ): void {
-  const heading = component.elements.find(
-    (el) => el.role === 'heading' && el.textContent && !el.boundProp && !el.boundState
-  );
-  if (!heading?.textContent) return;
-
   const base = buildRequiredPropsAndArrangement(component.props);
+  const { text, hiddenBy } = pickVisibleHeading(component, base.props);
+  if (!text) {
+    if (hiddenBy) {
+      skipped.push({
+        title: `renders ${hiddenBy.text} heading`,
+        reason: `only rendered when ${hiddenBy.condition}, which the default mocks do not satisfy.`,
+      });
+    }
+    return;
+  }
+
   scenarios.push({
-    title: `renders ${heading.textContent} heading`,
+    title: `renders ${text} heading`,
     props: base.props,
     arrangement: base.arrangement,
     actions: [],
-    assertions: [{ kind: 'visible-heading', target: heading.textContent }],
+    assertions: [{ kind: 'visible-heading', target: text }],
   });
 }
 
@@ -274,7 +362,9 @@ function addMutationScenarios(
     });
   }
 
-  const actions = buildSubmitActions(component.elements);
+  const actions = buildSubmitActions(component.elements, (el) =>
+    isVisible(el.visibleWhen, component, base.props)
+  );
   if (actions) {
     scenarios.push({
       title: `submits form and invokes ${mutationHook.hookName}`,

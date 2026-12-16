@@ -175,6 +175,68 @@ These packages need **no provider**. Their hooks run for real and produce no war
 
 If a component uses a hook from any other package, it runs unmocked and the generator prints a `PACKAGE_HOOK_NOT_REGISTERED` warning. If that hook needs a provider, declare it as described below.
 
+#### Child components
+Child components render inside the generated test too, so their hooks matter. In `--mode advanced`, the generator follows the project components the target renders, up to 4 levels deep and 40 files.
+- **Unit:** child hooks are mocked with the same defaults as the target's own hooks. If a child uses another hook from a module the target already mocks, that hook is added to the same `vi.mock`. The mock is partial whenever a component imports other things from that module.
+- **Integration:**
+  - Child hooks run for real.
+  - A child's queries and mutations are mocked at the same network boundary as the target's, and its requests stay pending.
+  - Its Zustand stores are reset before each test.
+  - The providers it needs (router, query client, `FormProvider`, declared providers) are added.
+  - If a child's request function can't be found, or a child reads a React Context, you get an `INTEGRATION_CHILD_DEPENDENCY` warning.
+
+#### What counts as on screen
+A scenario only targets elements that are rendered in that test.
+- **Conditions considered:** `{cond && …}` and `cond ? … : …` branches, and early-return guards (`if (isLoading) return <Spinner />`). Everything after a guard renders only when the guard condition is false.
+- **Values used:**
+  - Unit tests use the mocked hook values.
+  - Integration tests assume queries are pending, mutations are idle, and stores hold their literal initial state.
+  - Anything else is unknown and never assumed.
+- **Guard content becomes scenarios:** text returned by a guard on `isLoading`/`isPending` or `error`/`isError` is used for the loading and error scenarios.
+- **Content that needs loaded data:** it is not part of the default render. It is tested by the success scenario below, which supplies the data.
+
+#### Scenarios that need data
+In `--mode advanced`, some scenarios need data: a response from the server, or a result from a hook. The generator builds this data from your TypeScript types (see [Test data](#test-data-fixtures)). If it cannot build trustworthy data, the scenario is not generated. Instead, the test file ends with a comment saying why.
+
+| Scenario | `--type unit` | `--type integration` |
+|---|---|---|
+| **Success state** | `renders the data useX returns`: the hook mock returns the fixture. | `shows the data once getX resolves`: the API function resolves with the fixture. |
+| **Empty state** | `renders the empty state when useX returns no items`: lists in the fixture become `[]`. | The same, with the API function resolving the empty variant. Only generated when the hook returns the response unchanged. |
+| **Retry** | — | `shows the data after "Retry" is clicked when getX failed`: the first request fails, and the second resolves with the fixture. |
+| **Mutation result** | `shows the result when useX succeeds`: the mock is in its success state, with the fixture as `data`. | `shows the result when saveX succeeds`: the form is submitted and the API function resolves with the fixture. |
+| **Navigation** | `navigates to /x when …`: `useNavigate` returns `mockNavigate`, and the test checks the arguments it is called with. | The real router is used, and the test checks `router.state.location.pathname` (TanStack Router) or a location probe (React Router). |
+| **Dependent requests** | When a custom hook gets `enabled: !!a.data`, the test checks it is called with `enabled: false` while the first hook loads, and with `enabled: true` once it has data. | `does not request getB while getA is pending`, then `requests getB after getA resolves`. |
+
+**Assertions**
+- Each scenario only checks text that the data actually brings to the screen:
+  - static text that is hidden before and shown after;
+  - values from the fixture, such as `{user.name}`, `{notice ?? '…'}` or `` {`${count} left`} ``.
+- Text that already reads the same before (an idle `Sign In` button label, for example) is not used.
+- If nothing visible changes, the scenario is skipped with "nothing on screen changes when it succeeds".
+
+**Navigation**
+- These calls are detected: `navigate(...)` from `useNavigate`, called directly in an `onClick`/`onSubmit` handler, in a mutation's `onSuccess`, or after `await mutateAsync(...)`.
+- Conditions on the result are respected. For `if (data.kind === 'authenticated') navigate(...)`, the fixture is the union member where `kind` is `'authenticated'`.
+- The test is not generated when:
+  - `navigate` runs inside `useEffect`;
+  - `navigate` runs in a callback handed to a child component (for example `<TwoFactorChallenge onSuccess={…}>`);
+  - in integration, the target is not a fixed path (`/users/$id`, a variable).
+- When the target is `/`, the component is mounted at `/__component__`, so reaching `/` proves the navigation happened.
+
+**Transformed responses**
+- Some hooks change the response before the component sees it, for example `select: toModel` or `return toModel(await login(c))`.
+- Unit tests are unaffected: the fixture is built from the hook's own result type.
+- Integration tests need a server response that produces the right result after the transform. The generator does not guess what the transform does, so it skips these scenarios with a hint naming the `fixtures` key to declare.
+
+#### Components that are refused
+A part of a compound UI component can only render inside its parent part. Examples: `SelectContent` returning `<SelectPrimitive.Portal>`, or `DialogPopup` returning `<Dialog.Popup>`. A test that renders the part alone fails, so the generator refuses it in every mode with `COMPOUND_PART_NEEDS_PARENT`, and no file is written. Test it through a component that renders the whole compound.
+
+A component is treated as a part when:
+- it returns `<Ns.Part>` (directly, or through a local wrapper component);
+- `Ns` is imported from a package;
+- `Part` is not `Root` or `Provider`;
+- the file also uses `Ns.Root`, or the package is `@base-ui/react`, `@radix-ui/*`, `@headlessui/react` or `@ark-ui/*`.
+
 #### Declaring your own providers (`testProviders`)
 Any provider the generator doesn't know can be declared in the `testProviders` section of `ruckus.json`. This covers third-party SDKs, your app's own React Contexts, auth or feature-flag providers, theming, and so on. The generator then handles it the same way as a built-in provider.
 
@@ -258,8 +320,59 @@ Without an entry, `--type integration` refuses this kind of component with `INTE
 - Names in your snippets are not type-checked until the test runs. Keep helper code (fake clients, reset functions) in a test-only file of your project and import it with `imports`.
 
 **Limits**
-- The analyzer reads the target component and follows the custom hooks it imports. It does not read child components, so a provider needed only by a child component is not detected.
 - A component that calls `useContext(SomeContext)` directly cannot be matched by an entry. Wrap the context in a custom hook (`useAuth()`) and declare the module that exports it.
+- In unit tests, a child that renders router components such as `<Link>` still needs a router. Use `--type integration` for those components.
+- Images, fonts, styles and JSON imports are never mocked. Vitest loads them the same way Vite does.
+
+### Test data (`fixtures`)
+The success, empty, mutation-result, navigation and dependent-request scenarios need data. The generator gets it in this order:
+
+1. **Declared:** the `fixtures` section of `ruckus.json`, keyed by the API function or hook name.
+2. **From types:** a value built from the TypeScript types.
+   - For a hook: the type of its `select`, or else what its `queryFn`/`mutationFn` resolves to.
+   - For an API function: what it resolves to.
+
+Values built from types are deterministic and readable:
+
+| Type | Value |
+|---|---|
+| `string` | Based on the property name: `email` → `"test@example.com"`, `id` → `"id-1"`, `token` → `"test-token"`, `*Url`/`avatar` → `"https://example.com/test"`, `*At`/`*Date` → `"2024-01-01T00:00:00.000Z"`; anything else → `"Test <name>"` (`policyNotice` → `"Test policy notice"`). |
+| `number` / `boolean` | `1` / `true` |
+| String or number literal unions | The first member, unless a condition in the component needs another one. |
+| Arrays | One item. The empty-state scenario uses `[]`. |
+| Discriminated unions | The member the component's condition needs (`data.kind === 'authenticated'`), otherwise the first. |
+| `Date` | `new Date('2024-01-01T00:00:00.000Z')` |
+| Functions | `vi.fn()` |
+| Optional properties | Filled in like the others; left out only when the type refers to itself |
+| `any` / `unknown` nested in an object | `null` |
+
+**When no value is built**
+- If the top-level type is `any`, `unknown` or `never`, or can't be resolved, no value is invented. The scenario is skipped with the reason, for example: `needs a data fixture: the type of the data useX(…) returns resolves to any. Declare one in ruckus.json "fixtures" under "useX".`
+- The project must type-check with its own `tsconfig.json`. A type that only exists in `node_modules` resolves to `any` when the packages are not installed.
+
+**Declaring fixtures**
+Use this for realistic values, or for transformed responses:
+
+```json
+{
+  "fixtures": {
+    "loginWithCredentials": {
+      "status": "SUCCESS",
+      "data": { "token": "jwt-token-abc", "user": { "id": "1", "name": "Jane Doe", "email": "jane@example.com" } }
+    },
+    "useTasks": [{ "id": "t1", "title": "Write docs", "done": false }]
+  }
+}
+```
+
+- **Keys:**
+  - An API function name: the value is the server response. It is used in integration tests, and also in unit tests when the hook returns the response unchanged.
+  - A hook name: the value is the hook's `data`. It is used in unit tests.
+- **Values:**
+  - Plain JSON.
+  - The value is written into the test exactly as given, and wins over values built from types.
+  - It is not checked against the types until the test runs.
+- **Validation:** an invalid section stops `--mode advanced` with `TEST_FIXTURE_CONFIG_INVALID`. Examples: the section is not an object, or a key is not a function or hook name.
 
 ## Jenkins Automation for Renovate
 

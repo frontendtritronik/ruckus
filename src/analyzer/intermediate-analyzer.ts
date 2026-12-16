@@ -1,10 +1,10 @@
 import ts from 'typescript';
 import type { ComponentModel, DependencyModel } from '../model/component-model.js';
 import type { Diagnostic } from '../model/diagnostic.js';
-import { locateExportedComponent } from './core/component-locator.js';
+import { compoundPartDiagnostic, locateExportedComponent } from './core/component-locator.js';
 import { collectLocalTypeShapes, extractShapedProps } from './core/props.js';
 import { analyzeJsxTree, analyzeStateAndAsync } from './core/rich-analysis.js';
-import { runtimeSpecifiers } from './core/ast-utils.js';
+import { isAssetModule, runtimeSpecifiers } from './core/ast-utils.js';
 
 /**
  * Intermediate policy: shared rich analysis (props shapes, state, forms, lists, ternaries,
@@ -75,6 +75,9 @@ export function analyzeIntermediateComponent(sourceFile: ts.SourceFile): Compone
       diagnostics,
     };
   }
+
+  const compoundPart = compoundPartDiagnostic(sourceFile, component);
+  if (compoundPart) diagnostics.push(compoundPart);
 
   const props = extractShapedProps(component.node, localTypes, (name, typeText) =>
     diagnostics.push({
@@ -174,8 +177,16 @@ function analyzeImports(
       continue;
     }
 
+    // Images, styles and other assets are data, not behavior: keep them real
+    if (isAssetModule(source)) continue;
+
     if (source.startsWith('.')) {
-      dependencies.push({ source, specifiers, supportedInBasic: false });
+      dependencies.push({
+        source,
+        specifiers,
+        supportedInBasic: false,
+        defaultSpecifier: stmt.importClause?.name?.text,
+      });
     }
   }
 

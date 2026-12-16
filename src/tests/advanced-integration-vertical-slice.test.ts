@@ -227,8 +227,13 @@ export function ItemList() {
     const res = runCreateTest({ componentPath, mode: 'advanced', type: 'integration', dryRun: true });
     expect(res.exitCode).toBe(0);
     const code = res.generatedCode!;
-    expect(code).toContain(`import { MemoryRouter } from 'react-router-dom';`);
-    expect(code).toContain('<MemoryRouter initialEntries={["/"]}>{ui}</MemoryRouter>');
+    expect(code).toContain(`import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';`);
+    // navigate('/new') is asserted: other paths render a probe that prints the pathname
+    expect(code).toContain(
+      '<MemoryRouter initialEntries={["/"]}><Routes><Route path="/" element={ui} /><Route path="*" element={<LocationProbe />} /></Routes></MemoryRouter>'
+    );
+    expect(code).toContain(`it('navigates to /new when "New" is clicked', async () => {`);
+    expect(code).toContain(String.raw`expect(await screen.findByTestId('ruckus-location')).toHaveTextContent(/^\/new$/);`);
     expect(code).not.toContain(`vi.mock('react-router-dom'`);
     expect(code).toContain(`vi.mock('../api/items.api', async (importOriginal) => ({`);
   });

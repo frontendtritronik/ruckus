@@ -21,6 +21,15 @@ import { rebaseModuleSpecifier, resolveComponentImportPath } from '../renderer/i
 import { I18N_DEFAULT, type AdvancedScenarioPlanResult } from './advanced-scenarios.js';
 import { buildRequiredPropsAndArrangement } from './intermediate-scenarios.js';
 import { buildSubmitActions } from './shared.js';
+import { dropCoveredSkips, integrationHookEnv, isVisible, pickVisibleHeading, withRenderEnv } from './visibility.js';
+import {
+  addDependentRequestScenarios,
+  addMutationDataScenario,
+  addNavigationScenarios,
+  addQueryDataScenarios,
+  type IntegrationDataContext,
+  type ScenarioFactory,
+} from './integration-data-scenarios.js';
 
 /**
  * Advanced `--type integration` strategy (component-level integration):
@@ -73,7 +82,12 @@ export function planAdvancedIntegrationScenarios(
   const boundaryUses: BoundaryUse[] = [];
   const packageMocks: ModuleMockModel[] = [];
   const bindings = component.hookBindings ?? [];
-  const providerReqs = component.providerRequirements ?? [];
+  // Child components render inside the same providers. A child reading React Context
+  // directly usually gets it from a parent in the same tree, so only its hooks are checked.
+  const providerReqs = [
+    ...(component.providerRequirements ?? []),
+    ...(component.descendantProviderRequirements ?? []).filter((p) => p.kind !== 'context'),
+  ];
 
   // 1. Providers -------------------------------------------------------------
   const queryReq = providerReqs.filter((p) => p.kind === 'query-client');
@@ -152,12 +166,7 @@ export function planAdvancedIntegrationScenarios(
         break;
 
       case 'router':
-        if (binding.hookName === 'useNavigate') {
-          skipped.push({
-            title: `navigation via ${binding.hookName}`,
-            reason: 'navigation assertions are not generated yet; the real router is rendered.',
-          });
-        }
+        // navigate(...) calls are planned with the other data scenarios below
         break;
 
       case 'query':
@@ -242,6 +251,45 @@ export function planAdvancedIntegrationScenarios(
     }
   }
 
+  // Hooks of rendered child components run for real too: their requests are mocked at the
+  // same boundary (and stay pending), their stores are reset, i18n returns keys.
+  const childNotes = new Set<string>();
+  for (const child of component.descendantHooks ?? []) {
+    const integ = child.integration;
+    const childName = child.fromFile.split(/[\\/]/).pop();
+    if (child.kind === 'query' || child.kind === 'mutation') {
+      if (!integ || integ.networkBoundaries.length === 0) {
+        childNotes.add(
+          `"${child.hookName}" in ${childName} runs unmocked: ${integ?.unresolvedReason ?? 'its request function was not found.'} It may send a real request.`
+        );
+        continue;
+      }
+      for (const ref of integ.networkBoundaries) {
+        boundaryUses.push({ ref, trigger: child.kind === 'mutation' ? 'submit' : 'mount' });
+      }
+    } else if ((child.kind === 'store' || child.kind === 'session') && integ?.moduleKind === 'zustand-store') {
+      if (integ.storeResetExport && integ.moduleFile) {
+        const statement = `${integ.storeResetExport}.setState(${integ.storeResetExport}.getInitialState(), true);`;
+        if (!setup.some((s) => s.statement === statement)) {
+          imports.push({ from: resolveComponentImportPath(testFilePath, integ.moduleFile), named: [integ.storeResetExport] });
+          setup.push({ statement });
+        }
+      }
+    } else if (child.kind === 'context' && child.source !== TANSTACK_QUERY_PACKAGE && child.source !== 'react') {
+      childNotes.add(
+        `"${child.hookName}" in ${childName} reads a React Context; if its provider is not rendered inside ${component.name}, the render fails. Declare it in ruckus.json "testProviders".`
+      );
+    } else if (child.kind === 'i18n' && !packageMocks.some((m) => m.modulePath === child.source)) {
+      packageMocks.push({
+        modulePath: child.source,
+        partial: true,
+        reason: 'i18n is outside the integration boundary: translations return their keys.',
+        namedExports: [{ name: child.exportName, kind: 'hook', defaultReturnExpression: I18N_DEFAULT }],
+      });
+    }
+  }
+  for (const note of childNotes) warn('INTEGRATION_CHILD_DEPENDENCY', note);
+
   if (diagnostics.some((d) => d.severity === 'error')) {
     return { testFileModel: null, diagnostics };
   }
@@ -293,26 +341,36 @@ export function planAdvancedIntegrationScenarios(
     assertions,
   });
 
-  const heading = component.elements.find(
-    (el) => el.role === 'heading' && el.textContent && !el.boundProp && !el.boundState
-  );
-  if (heading?.textContent) {
+  // On screen with real providers: requests pending, mutations idle, stores at their
+  // initial state. `if (isLoading) return …` guards hide what follows them.
+  const view = withRenderEnv(component, integrationHookEnv(bindings));
+  const heading = pickVisibleHeading(view, base.props);
+  if (heading.text) {
     scenarios.push(
-      scenario(`renders ${heading.textContent} heading with real providers`, pendingMountRequests(), [], [
-        { kind: 'async-visible-heading', target: heading.textContent },
+      scenario(`renders ${heading.text} heading with real providers`, pendingMountRequests(), [], [
+        { kind: 'async-visible-heading', target: heading.text },
       ])
     );
+  } else if (heading.hiddenBy) {
+    skipped.push({
+      title: `renders ${heading.hiddenBy.text} heading`,
+      reason: `only rendered when ${heading.hiddenBy.condition}; with requests pending it is not on screen, and the loaded state needs a data fixture.`,
+    });
   }
 
+  const ctx: IntegrationDataContext = { view, props: base.props, scenarios, skipped, scenario, pendingMountRequests };
   for (const binding of bindings) {
     const refs = binding.integration?.networkBoundaries ?? [];
     if (refs.length === 0) continue;
     if (binding.kind === 'mutation') {
-      addMutationScenarios(component, binding, refs, scenarios, skipped, scenario, pendingMountRequests);
+      addMutationScenarios(ctx, binding, refs);
     } else if (binding.kind === 'query') {
-      addQueryScenarios(binding, refs, scenarios, skipped, scenario, pendingMountRequests);
+      addQueryScenarios(ctx, binding, refs);
     }
   }
+  const routerWrapper = wrappers.find((w) => w.kind === 'tanstack-router' || w.kind === 'memory-router');
+  addNavigationScenarios(ctx, bindings, routerWrapper, routerReq?.sourcePackage, imports);
+  addDependentRequestScenarios(ctx, bindings);
 
   if (scenarios.length === 0) {
     diagnostics.push({
@@ -336,7 +394,7 @@ export function planAdvancedIntegrationScenarios(
       moduleMocks,
       wrappers: wrappers.length > 0 ? wrappers : undefined,
       asyncRender: true,
-      skipped,
+      skipped: dropCoveredSkips(skipped, scenarios),
     },
     diagnostics,
   };
@@ -347,24 +405,12 @@ function importFromConfig(from: string, configDir: string, testFilePath: string)
   return rebaseModuleSpecifier(from, path.join(configDir, 'ruckus.json'), testFilePath);
 }
 
-type ScenarioFactory = (
-  title: string,
-  overrides: MockBehaviorOverride[],
-  actions: UserActionModel[],
-  assertions: TestScenarioModel['assertions']
-) => TestScenarioModel;
-
-function addMutationScenarios(
-  component: ComponentModel,
-  binding: HookBindingModel,
-  refs: NetworkBoundaryModel[],
-  scenarios: TestScenarioModel[],
-  skipped: SkippedScenarioModel[],
-  scenario: ScenarioFactory,
-  pendingMountRequests: (except?: string[]) => MockBehaviorOverride[]
-): void {
+function addMutationScenarios(ctx: IntegrationDataContext, binding: HookBindingModel, refs: NetworkBoundaryModel[]): void {
+  const { view: component, scenarios, skipped, scenario, pendingMountRequests } = ctx;
   const request = refs[0]!.exportName;
-  const actions = buildSubmitActions(component.elements);
+  const actions = buildSubmitActions(component.elements, (el) =>
+    isVisible(el.visibleWhen, component, component.props.length > 0 ? buildRequiredPropsAndArrangement(component.props).props : [])
+  );
   if (!actions) {
     skipped.push({
       title: `${binding.hookName} submission`,
@@ -406,20 +452,12 @@ function addMutationScenarios(
     );
   }
 
-  skipped.push({
-    title: `${binding.hookName} success path`,
-    reason: `needs a response fixture matching what ${request} resolves to.`,
-  });
+  addMutationDataScenario(ctx, binding, actions);
 }
 
-function addQueryScenarios(
-  binding: HookBindingModel,
-  refs: NetworkBoundaryModel[],
-  scenarios: TestScenarioModel[],
-  skipped: SkippedScenarioModel[],
-  scenario: ScenarioFactory,
-  pendingMountRequests: (except?: string[]) => MockBehaviorOverride[]
-): void {
+function addQueryScenarios(ctx: IntegrationDataContext, binding: HookBindingModel, refs: NetworkBoundaryModel[]): void {
+  const { scenarios, scenario, pendingMountRequests } = ctx;
+  const success = addQueryDataScenarios(ctx, binding);
   const names = refs.map((r) => r.exportName);
   const request = names[0]!;
   const others = pendingMountRequests(names);
@@ -446,28 +484,29 @@ function addQueryScenarios(
     );
 
     if (binding.retryText) {
+      // Fails once, then resolves: with a fixture the data must appear after the retry
       scenarios.push(
         scenario(
-          `requests ${request} again when "${binding.retryText}" is clicked`,
+          success
+            ? `shows the data after "${binding.retryText}" is clicked when ${request} failed`
+            : `requests ${request} again when "${binding.retryText}" is clicked`,
           [
             ...others,
-            { exportName: request, behavior: 'pending' },
+            success ? success.resolve : { exportName: request, behavior: 'pending' },
             { exportName: request, behavior: 'reject-once' },
           ],
           [
             { kind: 'wait-text', targetQuery: binding.errorText },
             { kind: 'click', targetQuery: binding.retryText, queryBy: 'role' },
           ],
-          [{ kind: 'async-called-times', target: request, count: 2 }]
+          [
+            { kind: 'async-called-times', target: request, count: 2 },
+            ...(success ? [success.assertion] : []),
+          ]
         )
       );
     }
   }
-
-  skipped.push({
-    title: `${binding.hookName} success state`,
-    reason: `needs a data fixture matching what ${request} resolves to.`,
-  });
 }
 
 function dedupeRefs(uses: BoundaryUse[]): NetworkBoundaryModel[] {

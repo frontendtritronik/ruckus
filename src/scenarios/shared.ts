@@ -5,18 +5,21 @@ import type { UserActionModel } from '../model/test-model.js';
  * Types into every labelled textbox and clicks the submit button. Returns undefined when
  * the form has no detectable submit button.
  */
-export function buildSubmitActions(elements: ElementModel[]): UserActionModel[] | undefined {
-  // Only controls that render unconditionally: a form behind hook/state branches
-  // (`{!data ? <Spinner/> : <form/>}`) is not on screen with default mock values.
+export function buildSubmitActions(
+  elements: ElementModel[],
+  isOnScreen: (el: ElementModel) => boolean = (el) => !el.visibleWhen
+): UserActionModel[] | undefined {
+  // Only controls that are on screen: a form behind hook/state branches
+  // (`{!data ? <Spinner/> : <form/>}`) is not rendered with default mock values.
   const submit = elements.find(
-    (el) => el.role === 'button' && el.inputType === 'submit' && !el.visibleWhen
+    (el) => el.role === 'button' && el.inputType === 'submit' && isOnScreen(el)
   );
   const submitName = submit?.textContent ?? submit?.labelText;
   if (!submitName) return undefined;
 
   const actions: UserActionModel[] = [];
   for (const input of elements) {
-    if (input.role !== 'textbox' || input.visibleWhen) continue;
+    if (input.role !== 'textbox' || !isOnScreen(input)) continue;
     const target = input.labelText ?? input.placeholder;
     if (!target) continue;
     actions.push({

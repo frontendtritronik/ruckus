@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import ts from 'typescript';
 import { resolveLocalModule } from './module-resolver.js';
+import { UNKNOWN, literalValue } from './core/literal-value.js';
 
 /**
  * A function that sits at the network boundary of a query/mutation (e.g. `loginWithCredentials`
@@ -28,8 +29,72 @@ export interface HookModuleAnalysis {
   serverStateKind?: 'query' | 'mutation';
   /** Exported Zustand store that can be reset with `setState(getInitialState(), true)`. */
   storeResetExport?: string;
+  /** Literal initial values of the Zustand store created in the module. */
+  initialState?: Record<string, unknown>;
   /** Why the hook could not be analyzed, when applicable. */
   unresolvedReason?: string;
+  /** Server state: the hook's data is the request's result unchanged. */
+  passthrough?: boolean;
+  /** Server state: what transforms the result first (`authAdapter`, `toLoginResultModel`). */
+  transformedBy?: string;
+}
+
+/**
+ * Whether a useQuery/useMutation call hands the request's result to the component
+ * unchanged: `queryFn: getProfile`, `() => getProfile()`, `async (c) => { const r = await
+ * login(c); return r }`. A `select`, or returning `toModel(response)`, transforms it.
+ */
+export function analyzeResultFlow(call: ts.CallExpression): { passthrough: boolean; transformedBy?: string } {
+  const options = call.arguments[0];
+  if (!options || !ts.isObjectLiteralExpression(options)) return { passthrough: false };
+  let fn: ts.Expression | undefined;
+  for (const prop of options.properties) {
+    if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name)) continue;
+    if (prop.name.text === 'select') {
+      const select = prop.initializer;
+      return { passthrough: false, transformedBy: ts.isIdentifier(select) ? select.text : 'select' };
+    }
+    if (prop.name.text === 'queryFn' || prop.name.text === 'mutationFn') fn = prop.initializer;
+  }
+  if (!fn) return { passthrough: false };
+  if (ts.isIdentifier(fn)) return { passthrough: true };
+  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return { passthrough: false };
+
+  const unwrap = (e: ts.Expression): ts.Expression => {
+    while (ts.isAwaitExpression(e) || ts.isParenthesizedExpression(e)) e = e.expression;
+    return e;
+  };
+  const verdict = (returned: ts.Expression, assigned: Map<string, ts.Expression>): { passthrough: boolean; transformedBy?: string } => {
+    let e = unwrap(returned);
+    if (ts.isIdentifier(e) && assigned.has(e.text)) e = unwrap(assigned.get(e.text)!);
+    if (ts.isCallExpression(e)) {
+      // `toModel(response)` / `toModel(await login(c))` transform; `login(c)` is the request itself
+      const isRequest = e.arguments.every((a) => {
+        const u = unwrap(a);
+        return !ts.isCallExpression(u) && !(ts.isIdentifier(u) && assigned.has(u.text));
+      });
+      if (isRequest && !ts.isPropertyAccessExpression(e.expression)) return { passthrough: true };
+      return { passthrough: false, transformedBy: e.expression.getText() };
+    }
+    return { passthrough: false, transformedBy: `the object ${ts.isObjectLiteralExpression(e) ? 'built' : 'returned'} in ${prop(call)}` };
+  };
+  if (!ts.isBlock(fn.body)) return verdict(fn.body, new Map());
+
+  const assigned = new Map<string, ts.Expression>();
+  let returned: ts.Expression | undefined;
+  for (const stmt of fn.body.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer) assigned.set(d.name.text, d.initializer);
+      }
+    }
+    if (ts.isReturnStatement(stmt) && stmt.expression) returned = stmt.expression;
+  }
+  return returned ? verdict(returned, assigned) : { passthrough: false };
+}
+
+function prop(call: ts.CallExpression): string {
+  return call.expression.getText() === 'useMutation' ? 'mutationFn' : 'queryFn';
 }
 
 const SERVER_STATE_HOOKS = new Set([
@@ -45,7 +110,49 @@ const sourceFileCache = new Map<string, ts.SourceFile>();
 /** `create(`, `create<T>(`, `createStore(`, `createStore<{ a: () => void }>(` — generics may contain `>`. */
 const ZUSTAND_FACTORY_CALL = /\b(createStore|create)\s*[<(]/;
 
-function parseModule(file: string): ts.SourceFile | undefined {
+/**
+ * The state object a Zustand `create`/`createStore` initializer returns
+ * (`(set) => ({ status: 'idle', user: null, login: … })`), keeping literal values only.
+ */
+function findZustandInitialState(sourceFile: ts.SourceFile): Record<string, unknown> | undefined {
+  let found: Record<string, unknown> | undefined;
+  const returnedObject = (fn: ts.ArrowFunction | ts.FunctionExpression): ts.ObjectLiteralExpression | undefined => {
+    let body: ts.Node = fn.body;
+    while (ts.isParenthesizedExpression(body as ts.Expression)) body = (body as ts.ParenthesizedExpression).expression;
+    if (ts.isObjectLiteralExpression(body)) return body;
+    if (ts.isBlock(body)) {
+      const ret = body.statements.find(ts.isReturnStatement);
+      let expr = ret?.expression;
+      while (expr && ts.isParenthesizedExpression(expr)) expr = expr.expression;
+      if (expr && ts.isObjectLiteralExpression(expr)) return expr;
+    }
+    return undefined;
+  };
+  const searchInitializer = (node: ts.Node): void => {
+    if (found) return;
+    if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
+      const obj = returnedObject(node);
+      if (obj) {
+        const value = literalValue(obj) as Record<string, unknown>;
+        found = Object.fromEntries(Object.entries(value).filter(([, v]) => v !== UNKNOWN));
+        return;
+      }
+    }
+    ts.forEachChild(node, searchInitializer);
+  };
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isCallExpression(node) && /^(create|createStore)\b/.test(node.expression.getText())) {
+      for (const arg of node.arguments) searchInitializer(arg);
+      if (found) return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+export function parseModule(file: string): ts.SourceFile | undefined {
   const cached = sourceFileCache.get(file);
   if (cached) return cached;
   if (!fs.existsSync(file)) return undefined;
@@ -105,8 +212,19 @@ export function findRequestFunctionNames(call: ts.CallExpression): string[] {
 
     if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) {
       if (!ts.isBlock(value.body)) {
+        // `toModel(await login(c))`: the awaited call is the request, not the transform around it
+        const awaited: string[] = [];
+        const findAwaited = (node: ts.Node): void => {
+          if (ts.isAwaitExpression(node) && ts.isCallExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
+            awaited.push(node.expression.expression.text);
+          }
+          ts.forEachChild(node, findAwaited);
+        };
         const body = ts.isAwaitExpression(value.body) ? value.body.expression : value.body;
-        if (ts.isCallExpression(body) && ts.isIdentifier(body.expression)) {
+        if (body !== value.body) findAwaited(body);
+        else findAwaited(value.body);
+        if (awaited.length > 0) names.push(...awaited);
+        else if (ts.isCallExpression(body) && ts.isIdentifier(body.expression)) {
           names.push(body.expression.text);
         }
         continue;
@@ -279,6 +397,7 @@ export function analyzeHookModule(hookName: string, moduleFile: string): HookMod
       kind: 'zustand-store',
       networkBoundaries: [],
       storeResetExport: findStoreResetExport(sourceFile, hookName),
+      initialState: findZustandInitialState(sourceFile),
     };
   }
 
@@ -316,10 +435,13 @@ export function analyzeHookModule(hookName: string, moduleFile: string): HookMod
           : `no queryFn/mutationFn request call could be identified in "${hookName}".`;
     }
 
+    const flow = analyzeResultFlow(serverStateCalls[0]!);
     return {
       moduleFile,
       kind: 'server-state',
       networkBoundaries: boundaries,
+      passthrough: flow.passthrough,
+      transformedBy: flow.transformedBy,
       serverStateKind: serverStateCalls.some((c) => c.expression.getText() === 'useMutation')
         ? 'mutation'
         : 'query',

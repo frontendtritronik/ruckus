@@ -7,7 +7,7 @@ const compilerOptionsCache = new Map<string, ts.CompilerOptions>();
  * Loads compiler options (including `paths` aliases such as `@/*`) from the nearest
  * tsconfig.json above `fromDir`. Results are cached per config file.
  */
-function loadCompilerOptions(fromDir: string): ts.CompilerOptions {
+export function loadCompilerOptions(fromDir: string): ts.CompilerOptions {
   const configPath = ts.findConfigFile(fromDir, ts.sys.fileExists, 'tsconfig.json');
   if (!configPath) return {};
 

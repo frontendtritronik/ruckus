@@ -230,7 +230,10 @@ describe('declared providers in Advanced integration', () => {
     expect(code).toContain(
       `const wrapped = <AuthContext.Provider value={{ userName: 'Ada', logout: () => {} }}>{ui}</AuthContext.Provider>;`
     );
-    expect(code).toContain('<MemoryRouter initialEntries={["/"]}>{wrapped}</MemoryRouter>');
+    // navigate('/') is asserted, so the component is mounted elsewhere and "/" renders the probe
+    expect(code).toContain(
+      '<MemoryRouter initialEntries={["/__component__"]}><Routes><Route path="/__component__" element={wrapped} /><Route path="*" element={<LocationProbe />} /></Routes></MemoryRouter>'
+    );
     expect(code).not.toContain(`vi.mock('../auth/auth-context'`);
   });
 });

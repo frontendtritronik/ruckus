@@ -37,7 +37,14 @@ export interface AssertionModel {
     | 'enabled'
     | 'item-count'
     | 'async-visible-heading'
-    | 'async-called-times';
+    | 'async-called-times'
+    | 'some-text'
+    | 'async-some-text'
+    | 'not-called'
+    | 'last-called-with'
+    | 'async-called-with'
+    | 'router-path'
+    | 'location-path';
   target: string;
   expectedArgs?: string[];
   count?: number;
@@ -50,6 +57,8 @@ export interface TestScenarioModel {
   actions: UserActionModel[];
   assertions: AssertionModel[];
   mockOverrides?: MockBehaviorOverride[];
+  /** Integration: names destructured from renderWithProviders (`router`). */
+  renderResult?: string[];
 }
 
 export interface TestFileModel {
@@ -79,6 +88,11 @@ export interface ModuleMockModel {
     kind: 'fn' | 'async-fn' | 'hook';
     defaultReturnExpression?: string;
   }>;
+  /** The module's default export, mocked and imported under the component's local name. */
+  defaultExport?: {
+    name: string;
+    kind: 'fn' | 'async-fn' | 'hook';
+  };
 }
 
 export interface MockBehaviorOverride {
@@ -90,6 +104,10 @@ export interface MockBehaviorOverride {
 export interface TestWrapperModel {
   kind: 'query-client' | 'memory-router' | 'tanstack-router' | 'form-provider' | 'custom';
   initialEntries?: string[];
+  /** Router wrappers: path the component is mounted at (default "/"); other paths render a probe. */
+  componentPath?: string;
+  /** Router wrappers: navigation is asserted, so the router's location must be observable. */
+  observeLocation?: boolean;
   /** kind 'custom': provider name (for the generated comment). */
   name?: string;
   /** kind 'custom': statements run inside renderWithProviders() before rendering. */

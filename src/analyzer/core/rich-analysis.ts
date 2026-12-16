@@ -264,10 +264,35 @@ export function analyzeJsxTree(
         children?.some((c) => ts.isJsxElement(c) || ts.isJsxSelfClosingElement(c))
       );
 
+      // `<p>{profile.name}</p>`: the element's whole text is one expression
+      const meaningful = children?.filter((c) => !(ts.isJsxText(c) && c.getText().trim() === '')) ?? [];
+      const sole = meaningful.length === 1 ? meaningful[0] : undefined;
+      // Also `{done ? 'Saved' : label}`, `{notice ?? 'None'}` and template strings over data
+      const boundExpression =
+        sole && ts.isJsxExpression(sole) && sole.expression &&
+        (ts.isIdentifier(sole.expression) ||
+          ts.isPropertyAccessExpression(sole.expression) ||
+          ts.isConditionalExpression(sole.expression) ||
+          ts.isTemplateExpression(sole.expression) ||
+          (ts.isBinaryExpression(sole.expression) &&
+            (sole.expression.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+              sole.expression.operatorToken.kind === ts.SyntaxKind.BarBarToken)))
+          ? sole.expression.getText()
+          : undefined;
+      const hookBoundLocals = new Set(
+        hookBindings.flatMap((b) => [b.assignedVar, ...(b.destructuredProps ?? [])].filter(Boolean) as string[])
+      );
+      const listMatch = visibleWhen ? [...visibleWhen.matchAll(/each of ([\w.?]+) as (\w+)/g)].pop() : undefined;
+      const listItem = listMatch ? { source: listMatch[1]!, itemVar: listMatch[2]! } : undefined;
+      const rootOfBound = boundExpression?.split(/\??\./)[0];
+      const showsData = Boolean(
+        rootOfBound && (hookBoundLocals.has(rootOfBound) || listItem?.itemVar === rootOfBound)
+      );
+
       // Leaf <span>/<div> rendering a direct prop/state binding counts as text content
       const role =
         mapTagToRole(tag, inputType) ??
-        ((tag === 'span' || tag === 'div') && (boundProp || boundState) && !hasNestedJsx
+        ((tag === 'span' || tag === 'div') && (boundProp || boundState || showsData) && !hasNestedJsx
           ? 'paragraph'
           : undefined);
 
@@ -285,6 +310,11 @@ export function analyzeJsxTree(
           disabledProp,
           disabledState,
           visibleWhen,
+          ...(boundExpression ? { boundExpression } : {}),
+          ...(meaningful.some((c) => ts.isJsxText(c)) && meaningful.some((c) => ts.isJsxExpression(c))
+            ? { mixedText: true }
+            : {}),
+          ...(listItem ? { listItem } : {}),
         });
       } else if (/^[a-z]/.test(tag) && !LAYOUT_TAGS.has(tag)) {
         diagnostics.push(options.unsupportedElement(tag));
@@ -342,6 +372,14 @@ export function analyzeJsxTree(
       if (node.elseStatement) {
         visit(node.elseStatement, wrappingLabel, andCondition(visibleWhen, `!(${cond})`));
       }
+      // `if (isLoading) return <p>Loading…</p>` drives hook UI just like `{isLoading && …}`
+      if (hookBindings.length > 0) detectHookDrivenUiFrom(node.expression, node.thenStatement, hookBindings);
+      return;
+    }
+
+    // Early-return guards: everything after `if (cond) return …` renders only when !cond
+    if (ts.isBlock(node) && node !== body) {
+      visitStatements(node.statements, wrappingLabel, visibleWhen);
       return;
     }
 
@@ -368,14 +406,38 @@ export function analyzeJsxTree(
       ts.isPropertyAccessExpression(e.expression) &&
       e.expression.name.text === 'map'
     ) {
-      const each = andCondition(visibleWhen, `each of ${e.expression.expression.getText()}`);
+      const callback = e.arguments[0];
+      const itemParam =
+        callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) &&
+        callback.parameters[0] && ts.isIdentifier(callback.parameters[0].name)
+          ? callback.parameters[0].name.text
+          : undefined;
+      const each = andCondition(
+        visibleWhen,
+        `each of ${e.expression.expression.getText()}${itemParam ? ` as ${itemParam}` : ''}`
+      );
       for (const arg of e.arguments) visit(arg, label, each);
       return;
     }
     visit(e, label, visibleWhen);
   };
 
-  visit(body);
+  function visitStatements(
+    statements: ts.NodeArray<ts.Statement>,
+    label: string | undefined,
+    visibleWhen: string | undefined
+  ): void {
+    let current = visibleWhen;
+    for (const statement of statements) {
+      visit(statement, label, current);
+      if (isEarlyReturnGuard(statement)) {
+        current = andCondition(current, `!(${statement.expression.getText()})`);
+      }
+    }
+  }
+
+  if (ts.isBlock(body)) visitStatements(body.statements, undefined, undefined);
+  else visit(body);
   return { elements, interactions, conditions, lists };
 }
 
@@ -472,27 +534,52 @@ function findBindingForFlag(
 
 /** Loading/error text bound to hook state; the first match in source order wins. */
 function detectHookDrivenUi(expr: ts.Expression, hookBindings: HookBindingModel[]): void {
-  let condition: ts.Expression | undefined;
-  let shownBranch: ts.Expression | undefined;
-
   if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-    condition = expr.left;
-    shownBranch = expr.right;
+    detectHookDrivenUiFrom(expr.left, expr.right, hookBindings);
   } else if (ts.isConditionalExpression(expr)) {
-    condition = expr.condition;
-    shownBranch = expr.whenTrue;
+    detectHookDrivenUiFrom(expr.condition, expr.whenTrue, hookBindings);
   }
-  if (!condition || !shownBranch) return;
+}
 
-  const condText = condition.getText();
-  const loadingBinding = findBindingForFlag(hookBindings, condText, LOADING_FLAGS);
-  if (loadingBinding && !loadingBinding.loadingText) {
-    const text = branchMessageText(shownBranch);
-    if (text) loadingBinding.loadingText = text;
+/**
+ * `cond` shows `shown`. A flag also counts when it is one side of `||`
+ * (`if (isError || !config) return <Alert/>`): setting it alone shows the branch.
+ */
+function detectHookDrivenUiFrom(
+  condition: ts.Expression,
+  shown: ts.Node,
+  hookBindings: HookBindingModel[]
+): void {
+  const candidates: string[] = [];
+  const collect = (e: ts.Expression): void => {
+    const u = ts.isParenthesizedExpression(e) ? e.expression : e;
+    if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+      collect(u.left);
+      collect(u.right);
+    } else {
+      candidates.push(u.getText());
+    }
+  };
+  collect(condition);
+
+  for (const condText of candidates) {
+    const loadingBinding = findBindingForFlag(hookBindings, condText, LOADING_FLAGS);
+    if (loadingBinding && !loadingBinding.loadingText) {
+      const text = branchMessageText(shown);
+      if (text) loadingBinding.loadingText = text;
+    }
+    const errorBinding = findBindingForFlag(hookBindings, condText, ERROR_FLAGS);
+    if (errorBinding && !errorBinding.errorText) {
+      const text = branchMessageText(shown);
+      if (text) errorBinding.errorText = text;
+    }
   }
-  const errorBinding = findBindingForFlag(hookBindings, condText, ERROR_FLAGS);
-  if (errorBinding && !errorBinding.errorText) {
-    const text = branchMessageText(shownBranch);
-    if (text) errorBinding.errorText = text;
-  }
+}
+
+/** `if (cond) return …` with no else, where the then-branch always returns. */
+function isEarlyReturnGuard(statement: ts.Statement): statement is ts.IfStatement {
+  if (!ts.isIfStatement(statement) || statement.elseStatement) return false;
+  const then = statement.thenStatement;
+  if (ts.isReturnStatement(then)) return true;
+  return ts.isBlock(then) && then.statements.length > 0 && ts.isReturnStatement(then.statements[then.statements.length - 1]!);
 }

@@ -84,7 +84,8 @@ export function extractDirectText(
   const parts: string[] = [];
   for (const child of children) {
     if (ts.isJsxText(child)) {
-      const trimmed = child.getText().trim();
+      // JSX joins text lines with a single space, as the DOM (and Testing Library) sees it
+      const trimmed = child.getText().trim().replace(/\s*\n\s*/g, ' ');
       if (trimmed) parts.push(trimmed);
     } else if (
       ternaryFallback &&
@@ -139,7 +140,7 @@ const BUTTON_TAGS = new Set(['button', 'Button']);
  * element with direct text (so `<div><p>Failed</p><button>Retry</button></div>` → "Failed").
  * Buttons are never treated as status messages.
  */
-export function branchMessageText(node: ts.Expression): string | undefined {
+export function branchMessageText(node: ts.Node): string | undefined {
   const unwrapped = ts.isParenthesizedExpression(node) ? node.expression : node;
   if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) {
     return unwrapped.text || undefined;
@@ -220,6 +221,17 @@ export function inferStateType(initArg: ts.Expression | undefined): StateModel['
 }
 
 /** Default, named (non-`type`) and namespace import names. */
+/**
+ * Imports the bundler turns into data rather than code (images, fonts, media, styles, JSON,
+ * `?url` / `?raw` queries). They are never mocked: Vitest resolves them like Vite does.
+ */
+const ASSET_MODULE =
+  /\.(?:css|scss|sass|less|styl|pcss|png|jpe?g|gif|svg|webp|avif|ico|bmp|tiff?|mp4|webm|ogg|mp3|wav|flac|aac|woff2?|ttf|otf|eot|json|txt|md|html)$|\?(?:url|raw|inline|worker)\b/i;
+
+export function isAssetModule(source: string): boolean {
+  return ASSET_MODULE.test(source);
+}
+
 export function runtimeSpecifiers(stmt: ts.ImportDeclaration): string[] {
   const specifiers: string[] = [];
   const clause = stmt.importClause;
