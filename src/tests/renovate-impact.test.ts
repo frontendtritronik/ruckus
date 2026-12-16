@@ -73,7 +73,7 @@ describe('lockfile reading', () => {
         expect(() => parseYarnLockText('__metadata:\n  version: 6\n')).toThrow(UnsupportedLockfileError);
         expect(() => detectPackageManager({ packageJson: {}, hasPackageLock: true, hasYarnLock: true })).toThrow(/Both/);
         expect(detectPackageManager({ packageJson: { packageManager: 'yarn@1.22.22' }, hasPackageLock: true, hasYarnLock: true })).toBe('yarn');
-        expect(() => detectPackageManager({ packageJson: { packageManager: 'yarn@4.5.0' }, hasPackageLock: false, hasYarnLock: true })).toThrow(/npm and Yarn v1/);
+        expect(() => detectPackageManager({ packageJson: { packageManager: 'yarn@4.5.0' }, hasPackageLock: false, hasYarnLock: true })).toThrow(/Yarn 2 and newer are not supported/);
         expect(() => detectPackageManager({ packageJson: {}, hasPackageLock: false, hasYarnLock: false })).toThrow(/No package-lock/);
     });
 });

@@ -3,7 +3,7 @@
  * checking either out. git is run without a shell (git.exe on Windows), so refs and paths are safe.
  */
 import { execFileSync } from 'child_process';
-import type { PackageManager } from './lockfile';
+import { LOCKFILES, type PackageManager } from './lockfile';
 
 const run = (cwd: string, args: string[]): string =>
     execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024, windowsHide: true });
@@ -34,10 +34,11 @@ export function mergeBase(cwd: string, a: string, b: string): string {
 }
 
 /**
- * The lockfile that entered the history of 'rev' first ('yarn' for yarn.lock, 'npm' for package-lock.json),
- * or null when one is missing from the history or both came in the same commit.
+ * Of the lockfiles of 'among' (default: npm and Yarn), the one that entered the history of 'rev' first
+ * ('yarn' for yarn.lock, 'npm' for package-lock.json, 'pnpm' for pnpm-lock.yaml), or null when one of
+ * them is missing from the history or the earliest ones came in the same commit.
  */
-export function firstCommittedLockfile(cwd: string, rev: string): PackageManager | null {
+export function firstCommittedLockfile(cwd: string, rev: string, among: PackageManager[] = ['npm', 'yarn']): PackageManager | null {
     assertRef(rev);
     const firstAdded = (file: string): number | null => {
         try {
@@ -47,10 +48,10 @@ export function firstCommittedLockfile(cwd: string, rev: string): PackageManager
             return null;
         }
     };
-    const npm = firstAdded('package-lock.json');
-    const yarn = firstAdded('yarn.lock');
-    if (npm === null || yarn === null || npm === yarn) return null;
-    return yarn < npm ? 'yarn' : 'npm';
+    const added = among.map(manager => ({ manager, time: firstAdded(LOCKFILES[manager]) }));
+    if (added.length < 2 || added.some(a => a.time === null)) return null;
+    added.sort((a, b) => a.time! - b.time!);
+    return added[0]!.time === added[1]!.time ? null : added[0]!.manager;
 }
 
 /** File content at a commit, or null when the file does not exist there. */

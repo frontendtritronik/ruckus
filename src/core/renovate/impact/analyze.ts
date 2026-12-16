@@ -3,7 +3,7 @@
  * Everything is read from git, so neither commit needs to be checked out.
  */
 import { diffLockGraphs } from './lockfile-diff';
-import { PackageManager, RootManifest, UnsupportedLockfileError, bothLockfilesNote, detectPackageManager, needsLockfileChoice, parseLockGraph } from './lockfile';
+import { PackageManager, RootManifest, UnsupportedLockfileError, parseLockGraph, selectLockfile } from './lockfile';
 import { ManifestFetcher, PackageManifest, binNames, manifestSignals, mapLimit, repositoryUrl } from './manifest-diff';
 import { IMPORT_GREP_PATTERN, SOURCE_PATHSPECS, importReferences, scriptReferences } from './source-usage';
 import { grepAt, readFileAt, firstCommittedLockfile } from './git-source';
@@ -29,11 +29,8 @@ export function readProjectAt(cwd: string, sha: string): ProjectAtCommit {
     } catch (error) {
         throw new Error(`package.json in commit ${sha.slice(0, 7)} is not valid JSON: ${(error as Error).message}`);
     }
-    const packageLock = readFileAt(cwd, sha, 'package-lock.json');
-    const yarnLock = readFileAt(cwd, sha, 'yarn.lock');
-    const choice = needsLockfileChoice(manifest, packageLock !== null, yarnLock !== null);
-    const manager = detectPackageManager({ packageJson: manifest, hasPackageLock: packageLock !== null, hasYarnLock: yarnLock !== null, committedFirst: choice ? firstCommittedLockfile(cwd, sha) : null });
-    return { manager, manifest, lockText: (manager === 'npm' ? packageLock : yarnLock)!, ...(choice ? { note: bothLockfilesNote(manager) } : {}) };
+    const lockfile = selectLockfile(manifest, file => readFileAt(cwd, sha, file), present => firstCommittedLockfile(cwd, sha, present));
+    return { manifest, ...lockfile };
 }
 
 export interface AnalyzeOptions {

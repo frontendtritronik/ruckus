@@ -20,8 +20,8 @@ import { GateDecision, ImpactGateResult, PENDING_STATUSES, STATUS_CONTEXT, Valid
 import { BaselineValidator, CommitCheck, checkBaseline } from './baseline';
 import { CveComparison, compareTrivyReports, cveError, renderCveMarkdown } from '../security/cve-delta';
 import { TrivyScanOptions, TrivyScanResult, runTrivyScan } from '../security/trivy';
-import { logTail, validateApplication } from '../validation/run-validation';
-import { LockGraph, parseLockGraph } from '../impact/lockfile';
+import { ValidateApplicationOptions, logTail, validateApplication } from '../validation/run-validation';
+import { LOCKFILES, LockGraph, lockTextForScan, parseLockGraph } from '../impact/lockfile';
 import { BranchState, buildEvidencePack, needsRemediation, renderRemediationReport } from '../remediation/evidence-pack';
 import { PipelineContext, artifactUrl } from './context';
 import { Candidate, RepoWorkspace, safeName } from './workspace';
@@ -53,6 +53,8 @@ export interface ValidateOptions {
     scanner?: (options: TrivyScanOptions) => TrivyScanResult;
     /** Tests only: replaces install/test/build on baseline commits */
     baselineRunner?: (sha: string, logFile: string) => Promise<CommitCheck>;
+    /** Tests only: replaces finding or installing pnpm and Yarn */
+    packageManagerTools?: ValidateApplicationOptions['tools'];
     /** Run the application validation even when the same commit passed before */
     revalidate?: boolean;
     /** Only these branches */
@@ -78,7 +80,7 @@ function writeLockfiles(cwd: string, sha: string, dir: string): void {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(project.manifest, null, 2));
-    fs.writeFileSync(path.join(dir, project.manager === 'npm' ? 'package-lock.json' : 'yarn.lock'), project.lockText);
+    fs.writeFileSync(path.join(dir, LOCKFILES[project.manager]), lockTextForScan(project.manager, project.lockText));
 }
 
 /** The four steps of 'validate'; Jenkins runs each as its own stage, a local run does all of them */
@@ -260,6 +262,8 @@ async function applicationStep(state: RunState, options: ValidateOptions): Promi
         cacheFile: path.join(context.workRoot, 'baseline-cache.json'),
         logDir: path.join(context.reportsDir, '_baseline'),
         timeoutMs: options.timeoutMs,
+        toolsRoot: context.toolsRoot,
+        tools: options.packageManagerTools,
         log,
         run: options.baselineRunner
     });
@@ -280,7 +284,7 @@ async function applicationStep(state: RunState, options: ValidateOptions): Promi
             let worktree: string | null = null;
             try {
                 worktree = workspace.addWorktree(entry.sha, entry.folder);
-                validation = await validateApplication({ dir: worktree, logFile, timeoutMs: options.timeoutMs });
+                validation = await validateApplication({ dir: worktree, logFile, timeoutMs: options.timeoutMs, toolsRoot: context.toolsRoot, tools: options.packageManagerTools });
             } catch (error) {
                 validation = { status: 'error', error: (error as Error).message };
             } finally {

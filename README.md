@@ -45,7 +45,7 @@ Check `yarn.lock` after installing: the `resolved` line of `ruckus` should start
 pnpm add -D "git+https://github.com/frontendtritronik/ruckus.git#main"
 ```
 
-Commit the updated `pnpm-lock.yaml`. Ruckus CLI commands can run in pnpm projects, but `ruckus renovate` currently supports only npm and Yarn v1 lockfiles.
+Commit the updated `pnpm-lock.yaml`. To update Ruckus later, run `pnpm update ruckus`. pnpm fetches GitHub dependencies as HTTPS downloads, so `pnpm-lock.yaml` records a `https://codeload.github.com/...` address for `ruckus`.
 
 *Note: The CLI will automatically compile itself upon installation via the `prepare` script.*
 
@@ -328,7 +328,7 @@ For every changed dependency it reports:
 - changes to the published package that can break consumers (removed exports or type declarations, unmet peer dependencies, a Node.js requirement the pipeline doesn't meet, deprecation);
 - every changed transitive package and the chain that pulls it in.
 
-Only npm (lockfile version 2 or 3) and Yarn v1 projects are supported.
+Supported: npm (lockfile version 2 or 3), Yarn v1, and pnpm 8 or newer (`pnpm-lock.yaml` with lockfile version 6.0 or 9.0). Yarn 2+ and pnpm 7 or older are not. In a pnpm workspace, every package is installed, scanned and compared, but the root `package.json` counts as "the project" for direct dependencies; updates Renovate makes in `pnpm-workspace.yaml` (catalogs, overrides) are recognised.
 
 | Status | Meaning |
 |--------|---------|
@@ -356,13 +356,13 @@ npx ruckus renovate check --branch renovate/axios-1.x    # one branch, like RECH
 npx ruckus renovate check --dry-run                      # everything runs, nothing is pushed or posted (DRY_RUN)
 ```
 
-It needs only what `ruckus renovate init` saved (repository and token) and Node.js 24.22.3 or newer. Ruckus downloads Trivy itself (checksum verified), and, for Yarn projects, uses `npx yarn@1.22.22` when your computer has no Yarn. Your own checkout can be on any branch: Ruckus works in its own clone.
+It needs only what `ruckus renovate init` saved (repository and token) and Node.js 24.22.3 or newer. Ruckus downloads Trivy itself (checksum verified), and installs pnpm or Yarn 1 into its cache folder when your computer has no suitable version (see "pnpm and Yarn" below). Your own checkout can be on any branch: Ruckus works in its own clone.
 
 The stages, in the same order as the Jenkins job:
 
 | Stage | What happens |
 |-------|--------------|
-| Prepare | Checks Node.js, git and npm, finds or downloads Trivy, confirms the development branch exists, and shows the project warnings (`[!]`) |
+| Prepare | Checks Node.js, git and npm, finds or downloads Trivy, finds or installs pnpm / Yarn 1 for pnpm and Yarn projects, confirms the development branch exists, and shows the project warnings (`[!]`) |
 | Renovate: update branches | Renovate creates and updates `renovate/*` branches, without opening PRs. Skipped with `--branch`. |
 | Ruckus: checks | Dependency impact, vulnerabilities, install/test/build on every branch (or only the `--branch`), then the three commit statuses |
 | Renovate: open PRs | Renovate opens a PR for every branch whose statuses are all green |
@@ -376,7 +376,7 @@ A failing stage stops the run, as in Jenkins. Renovate's output is shortened on 
 - macOS: `~/Library/Caches/ruckus`
 - Linux: `~/.cache/ruckus` (or `$XDG_CACHE_HOME/ruckus`)
 
-Trivy and its vulnerability database (about 1.9 GB unpacked) are stored there once and shared by all your projects. Set `RUCKUS_CACHE_DIR` to use another folder.
+Trivy and its vulnerability database (about 1.9 GB unpacked), and any pnpm or Yarn that Ruckus installed (about 5 MB each), are stored there once and shared by all your projects. Set `RUCKUS_CACHE_DIR` to use another folder.
 
 **How it differs from a Jenkins run:**
 
@@ -410,7 +410,7 @@ Renovate does not open a PR as soon as it finds an update. Ruckus first checks t
 |---|-------|------|
 | 0 | Terminal | `ruckus renovate init`, then `ruckus renovate automate` (opens the PR) |
 | 1 | Jenkins | Install Node.js 24 as a tool named `nodejs24` |
-| 1b | Nothing to do | Trivy is downloaded by the job itself (optional: an administrator installs it instead) |
+| 1b | Nothing to do | Trivy, and pnpm or Yarn 1 when the project needs them, are installed by the job itself (optional: an administrator installs them instead) |
 | 2 | Jenkins | Add the Renovate token as a credential with ID `renovate-token-id` |
 | 2b | Jenkins | Optional (not needed on github.com): add a github.com token with ID `github-com-token-id` |
 | 3 | Jenkins | Create a Pipeline job that reads `Jenkinsfile.renovate` |
@@ -452,6 +452,23 @@ An installation on the agent always wins. Install Trivy yourself only when the a
 - **Linux agent:** follow https://trivy.dev/latest/getting-started/installation/ (apt, yum or the install script).
 
 Trivy itself downloads its vulnerability database (about 80 MB, about 1.9 GB unpacked) when it is out of date, at most once per run, and keeps it in `.ruckus/trivy-cache` in the job's workspace. The agent needs outbound access to `mirror.gcr.io` (or `ghcr.io`) for this. Only `package.json` and the lockfile are scanned; your source code does not leave the agent.
+
+#### pnpm and Yarn (nothing to do)
+
+Renovate rewrites `pnpm-lock.yaml` and `yarn.lock` by running `pnpm` or `yarn` itself, so the agent needs the right one. You don't have to install it. For pnpm and Yarn projects, the **Prepare** stage looks on the agent's `PATH` first and otherwise installs one from the npm registry into `.ruckus/pnpm/<version>` or `.ruckus/yarn/<version>` (about 5 MB, once; npm checks its integrity). Renovate finds it through `.ruckus/bin`, and install/test/build uses the same tool. npm projects need nothing extra.
+
+Which version is used:
+
+| Project | Version |
+|---------|---------|
+| `package.json` has `"packageManager": "pnpm@x.y.z"` | exactly that version (also when a Renovate branch changes it) |
+| `pnpm-lock.yaml` lockfile version 9.0 (pnpm 9 or newer) | pnpm 9 or newer from `PATH`, otherwise pnpm 10.34.10 |
+| `pnpm-lock.yaml` lockfile version 6.0 (pnpm 8) | pnpm 8 from `PATH`, otherwise pnpm 8.15.9 |
+| `yarn.lock` (Yarn v1) | Yarn 1 from `PATH`, otherwise Yarn 1.22.22 |
+
+The console shows, for example, `[✓] pnpm 10.34.10 (installed by Ruckus to .ruckus/pnpm/10.34.10; lockfile 9.0)`. Set `"packageManager"` in `package.json` if the whole team should use one exact pnpm version.
+
+Trivy reads development dependencies of a pnpm 8 lockfile (version 6.0) only if they are not marked `dev: true`, so Ruckus clears that mark in the copy it scans. pnpm 8 projects therefore get the same vulnerability check as all others. The lockfile in the repository is not changed.
 
 ### Step 2: Add the Renovate token to Jenkins
 
@@ -529,7 +546,7 @@ Each run has eight stages:
 
 | Stage | What happens |
 |-------|--------------|
-| Prepare | Installs its own copy of Ruckus from the `main` branch of the Ruckus repository (never the one in your `package.json`), checks Node.js, npm and git, and downloads Trivy if the agent has none |
+| Prepare | Installs its own copy of Ruckus from the `main` branch of the Ruckus repository (never the one in your `package.json`), checks Node.js, npm and git, downloads Trivy if the agent has none, and installs pnpm or Yarn 1 if the project needs one the agent lacks |
 | Renovate: update branches | Renovate creates and updates `renovate/*` branches. It opens no PR yet. |
 | Ruckus: dependency impact | Picks the `renovate/*` branches to check, marks their three statuses "pending", and analyzes each update's impact on your code |
 | Ruckus: vulnerabilities | Scans each branch and the point where it left the development branch with Trivy, and compares |
@@ -544,7 +561,7 @@ The three checks, each a commit status:
 |--------|----------|
 | `ruckus/dependency-impact` | The analysis could not run, or a changed API your code uses comes with a failing install/test/build (confirmed impact). A likely or potential impact, or a major update, adds the `needs-review` label but does not block. |
 | `ruckus/cve-delta` | The update adds a new HIGH or CRITICAL vulnerability (also one without a fix yet), or Trivy could not run. LOW and MEDIUM are listed for information. Vulnerabilities that already exist on the development branch never block. |
-| `ruckus/application` | `npm ci` / `yarn install --frozen-lockfile` (npm or Yarn is picked per branch from its lockfile; with both lockfiles, `packageManager` in `package.json` decides, else the lockfile committed first), the `test` script or the `build` script fails. Scripts that do not exist in `package.json` are skipped; the report lists what ran. No secrets are passed to these scripts. When a branch fails, the same checks run on the development branch (see "When the development branch itself is broken"). |
+| `ruckus/application` | `npm ci` / `yarn install --frozen-lockfile` / `pnpm install --frozen-lockfile` (the package manager is picked per branch from its lockfile; with more than one lockfile, `packageManager` in `package.json` decides, else the lockfile committed first), the `test` script or the `build` script fails. Scripts that do not exist in `package.json` are skipped; the report lists what ran. No secrets are passed to these scripts. When a branch fails, the same checks run on the development branch (see "When the development branch itself is broken"). |
 
 The result per branch:
 
@@ -597,14 +614,14 @@ The guide is specific to the problem:
 
 | Problem | What the guide gives you |
 |---------|--------------------------|
-| New HIGH/CRITICAL vulnerability | The CVE, the version that fixes it, the direct dependency that pulls the package in, and the command or `overrides` / `resolutions` entry to use |
+| New HIGH/CRITICAL vulnerability | The CVE, the version that fixes it, the direct dependency that pulls the package in, and the command or `overrides` / `resolutions` / pnpm `overrides` entry to use |
 | Install, test or build failed | The failing command and the error lines from its log |
 | A breaking change hits your code | The breaking-change notes, the files and lines that use the changed API, and the migration guide |
 
 It always ends with the commands to reproduce the checks locally, push the fix, and re-check. The fix goes directly on Renovate's branch:
 
 1. Check out the branch, for example `git checkout renovate/axios-1.x`, and run the commands from the guide to reproduce the failure.
-2. Fix it by changing code or `package.json`. Let npm or Yarn regenerate the lockfile; never edit it by hand. Don't delete tests or relax security settings to get green.
+2. Fix it by changing code or `package.json`. Let npm, Yarn or pnpm regenerate the lockfile; never edit it by hand. Don't delete tests or relax security settings to get green.
 3. Commit with your own Git identity and push.
 4. Re-check: wait for the next scheduled run, or in Jenkins use **Build with Parameters** with `RECHECK_BRANCH` set to the branch name. When all three statuses are green, Ruckus opens the PR (Renovate does not open PRs for branches a person changed) and removes the branch from the Dashboard comment.
 
@@ -615,6 +632,8 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 > **Upgrading from an earlier Ruckus:** branches that Renovate created before this version were committed under the token owner's name, so Renovate now treats them as edited by a person. Their PRs stay open and can be merged as usual, and Renovate posts a one-time "Edited/Blocked" comment on each. To let Renovate take a PR over again, tick its rebase/retry checkbox: Renovate rebuilds the branch on the next run. Don't close the PR (or delete its branch, which closes the PR) to reset it: Renovate treats a closed PR as "skip this version". `ruckus renovate automate` prints this notice when it upgrades a repository that has open Renovate PRs.
 >
 > **Upgrading from Ruckus v1:** v1's `ruckus renovate init` wrote a `renovate.json` (with `prCreation`, `automerge` and `schedule`), which may have been committed. Delete it from the repository's default branch: Renovate still reads it, and its `prCreation` lets PRs open before the checks finish. The `autoPr` / `autoMerge` keys in `ruckus.json` are ignored. Then run `ruckus renovate automate` to replace the v1 Jenkinsfile.
+>
+> **pnpm and Yarn projects:** Jenkinsfiles generated before pnpm support don't put `.ruckus/bin` on Renovate's `PATH`. On an agent without a suitable pnpm or Yarn 1, Renovate then cannot update the lockfile. Run `ruckus renovate automate` again to get the current Jenkinsfile.
 
 ### Troubleshooting
 
@@ -637,8 +656,11 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | `[✗] Trivy ... does not match its published checksum` | The download was changed on the way, often by a proxy that rewrites downloads. It was not used. Ask IT about the proxy, or install Trivy on the agent (Step 1b). |
 | `[✗] Repo ... branch 'dev' does not exist` | The development branch was renamed or deleted. The job stops before Renovate runs, because Renovate would otherwise delete every `renovate/*` branch and close their PRs. Run `ruckus renovate automate` again. |
 | `[✗] git ... (needs 2.31 or newer)` | Update Git for Windows (or git) on the agent. |
-| `[!] SSH deps ... fetched over SSH` in Prepare | The lockfile fetches a dependency with a `git+ssh://` or `git@host:` address. The agent has no SSH key, so install fails on every branch (the branches show "development branch broken"). Re-add the dependency over HTTPS (for GitHub with Yarn: `yarn add -D "git+https://github.com/owner/repo.git#ref"`), check that the lockfile's `resolved` line starts with `git+https://`, and commit. |
-| `[!] Project ... Both package-lock.json and yarn.lock exist` in Prepare | Someone ran the other package manager once. Ruckus uses the lockfile that was committed first and keeps working, but Renovate updates both lockfiles. Delete the other one, or set `"packageManager"` in `package.json` (for example `"yarn@1.22.22"`). |
+| `[!] SSH deps ... fetched over SSH` in Prepare | The lockfile fetches a dependency with a `git+ssh://` or `git@host:` address. The agent has no SSH key, so install fails on every branch (the branches show "development branch broken"). Re-add the dependency over HTTPS (for GitHub with Yarn: `yarn add -D "git+https://github.com/owner/repo.git#ref"`; with pnpm: `pnpm add -D "git+https://..."`), check that the lockfile's `resolved` line (pnpm: `repo:` / `tarball:`) starts with `git+https://` or `https://`, and commit. |
+| `[!] Project ... Both package-lock.json and yarn.lock exist` in Prepare (or `pnpm-lock.yaml`) | Someone ran another package manager once. Ruckus uses the lockfile that was committed first and keeps working, but Renovate updates every lockfile. Delete the others, or set `"packageManager"` in `package.json` (for example `"yarn@1.22.22"` or `"pnpm@10.34.10"`). |
+| `[✗] pnpm ... installing it failed` | The agent cannot reach the npm registry, which it also needs to install Ruckus and the project. Allow it, or install that pnpm version on the agent (it is then found on `PATH`). |
+| `[!] Project ... lockfileVersion 5.4 (pnpm 7 or older)` | Ruckus reads pnpm 8 lockfiles and newer. Run `pnpm install` once with pnpm 8 or newer and commit the upgraded `pnpm-lock.yaml`. |
+| Renovate PRs of a pnpm or Yarn project change `package.json` but not the lockfile | The Jenkinsfile is older than pnpm support, so Renovate could not find pnpm or Yarn on the agent. Run `ruckus renovate automate` again: the new Jenkinsfile puts `.ruckus/bin` on Renovate's `PATH`. |
 | `ruckus/cve-delta` red with "Trivy ... failed" or a database error | The agent cannot download the vulnerability database. Allow outbound access to `mirror.gcr.io` / `ghcr.io`, or ask the administrator about a mirror. |
 | A commit stays on "pending" | The run was interrupted (stopped, timed out, agent restarted) before the "decide and post statuses" stage, or the results could not be posted even after retries. No PR opens while a check is pending; the next run replaces the statuses. Use `RECHECK_BRANCH` to fix it right away. |
 | `Statuses could not be posted` | The token from Step 2 cannot set commit statuses. Give it that permission. |
@@ -647,7 +669,7 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | Statuses end in "(checked locally)" | They were posted by `ruckus renovate check`. The next Jenkins run checks those commits again on the agent and replaces them. |
 | `Branch not found` with `RECHECK_BRANCH` | Use the full branch name, for example `renovate/axios-1.x`, as shown on the Dashboard. |
 | The Dashboard comment still lists a branch you fixed | It is updated when that branch is checked again: re-check it with `RECHECK_BRANCH`, or wait for the next run. |
-| Every update says "development branch broken" | The development branch fails its own install, test or build. Run `npm ci` and the `test` / `build` scripts on it locally (the error lines are in the guide), fix it, then update the branches as described in "When the development branch itself is broken". |
+| Every update says "development branch broken" | The development branch fails its own install, test or build. Run `npm ci` (or `yarn install --frozen-lockfile` / `pnpm install --frozen-lockfile`) and the `test` / `build` scripts on it locally (the error lines are in the guide), fix it, then update the branches as described in "When the development branch itself is broken". |
 | An update disappeared after its branch was deleted | Its PR was closed with the branch, and Renovate skips closed updates. Tick it under "Ignored or Blocked" on the Dependency Dashboard. |
 | `ruckus/application` red only in Jenkins | The project needs something the agent lacks (a private registry login, a browser for tests, more memory). See `validation.log` in the build artifacts. |
 | Changed the schedule in `init` | Run `ruckus renovate automate` again, merge the PR, and run the job once so Jenkins picks up the new trigger. |

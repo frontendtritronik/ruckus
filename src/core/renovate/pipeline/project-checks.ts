@@ -6,13 +6,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { firstCommittedLockfile, readFileAt } from '../impact/git-source';
-import { PackageManager, RootManifest, bothLockfilesNote, detectPackageManager, needsLockfileChoice } from '../impact/lockfile';
+import { LOCKFILES, PackageManager, ProjectLockfile, RootManifest, parseLockGraph, pnpmLockfileVersion, selectLockfile } from '../impact/lockfile';
 
 export interface SshDependency {
     name: string;
     url: string;
     /** Where it was found */
-    file: 'package.json' | 'yarn.lock' | 'package-lock.json';
+    file: 'package.json' | 'yarn.lock' | 'package-lock.json' | 'pnpm-lock.yaml';
 }
 
 const SSH_URL = /^(?:git\+ssh:\/\/|ssh:\/\/|git@[\w.-]+:)/;
@@ -28,8 +28,16 @@ function yarnEntryName(header: string): string {
     return at > 0 ? first.slice(0, at) : first;
 }
 
+/** Name from a pnpm-lock.yaml package key: '/@scope/pkg@1.0.0', 'pkg@git+ssh://…', 'gitea.example/team/pkg/abc123' */
+function pnpmEntryName(key: string): string {
+    const plain = key.replace(/^\//, '');
+    const at = plain.indexOf('@', plain.startsWith('@') ? 1 : 0);
+    return at > 0 ? plain.slice(0, at) : plain;
+}
+
 /** Dependencies the package manager can only fetch over SSH */
 export function sshDependencies(manager: PackageManager, manifest: RootManifest, lockText: string): SshDependency[] {
+    // npm and pnpm fetch GitHub, GitLab and Bitbucket repositories as HTTPS tarballs (verified for GitHub)
     const fetchesOverSsh = (url: string) => SSH_URL.test(url) && (manager === 'yarn' || !NPM_HTTPS_HOSTS.test(url));
     const found = new Map<string, SshDependency>();
     const add = (dependency: SshDependency) => {
@@ -43,7 +51,17 @@ export function sshDependencies(manager: PackageManager, manifest: RootManifest,
         }
     }
 
-    if (manager === 'yarn') {
+    if (manager === 'pnpm') {
+        // 'resolution: {commit: …, repo: git+ssh://…, type: git}' (or a tarball address) under the package's key
+        let current = '';
+        for (const line of lockText.split(/\r?\n/)) {
+            const key = line.match(/^ {2}(['"]?)(.+?)\1:\s*(\{\})?\s*$/);
+            if (key) current = key[2]!;
+            for (const match of line.matchAll(/\b(?:repo|tarball):\s*['"]?([^,}\s'"]+)/g)) {
+                if (fetchesOverSsh(match[1]!)) add({ name: pnpmEntryName(current), url: match[1]!, file: 'pnpm-lock.yaml' });
+            }
+        }
+    } else if (manager === 'yarn') {
         for (const block of lockText.split(/\r?\n(?=\S)/)) {
             const resolved = block.match(/^\s+resolved\s+"?([^"\s]+)"?/m)?.[1];
             if (resolved && !block.startsWith('#') && fetchesOverSsh(resolved)) add({ name: yarnEntryName(block.split(/\r?\n/)[0]!), url: resolved, file: 'yarn.lock' });
@@ -72,58 +90,89 @@ function displayUrl(url: string): string {
 
 export type ProjectCheckRow = { level: 'info' | 'warning'; name: string; detail: string };
 
+/** The project's package.json and the lockfile the checks use */
+export interface ProjectFiles {
+    manifest: RootManifest;
+    lockfile: ProjectLockfile;
+    /** pnpm-workspace.yaml exists */
+    pnpmWorkspace: boolean;
+}
+
+export interface ProjectCheck {
+    rows: ProjectCheckRow[];
+    /** null when there is no package.json or no usable lockfile */
+    project: ProjectFiles | null;
+}
+
+const readDir = (dir: string) => (file: string) => {
+    const full = path.join(dir, file);
+    return fs.existsSync(full) ? fs.readFileSync(full, 'utf-8') : null;
+};
+
 /** Rows for 'prepare' about the project in 'dir' (a checkout); empty when it has no package.json */
 export function checkProject(dir: string): ProjectCheckRow[] {
-    const read = (file: string) => {
-        const full = path.join(dir, file);
-        return fs.existsSync(full) ? fs.readFileSync(full, 'utf-8') : null;
-    };
-    return projectRows(read, () => firstCommittedLockfile(dir, 'HEAD'));
+    return inspectProject(dir).rows;
 }
 
 /** The same rows for a commit of a clone without a checkout ('check' reads its own clone of the development branch) */
 export function checkProjectAt(cwd: string, ref: string): ProjectCheckRow[] {
-    return projectRows(file => readFileAt(cwd, ref, file), () => firstCommittedLockfile(cwd, ref));
+    return inspectProjectAt(cwd, ref).rows;
 }
 
-function projectRows(read: (file: string) => string | null, committedFirst: () => PackageManager | null): ProjectCheckRow[] {
+/** Rows and the project files of a checkout (Jenkins: the workspace) */
+export function inspectProject(dir: string): ProjectCheck {
+    return projectCheck(readDir(dir), present => firstCommittedLockfile(dir, 'HEAD', present));
+}
+
+/** Rows and the project files of a commit of a clone without a checkout */
+export function inspectProjectAt(cwd: string, ref: string): ProjectCheck {
+    return projectCheck(file => readFileAt(cwd, ref, file), present => firstCommittedLockfile(cwd, ref, present));
+}
+
+const MANAGER_LABEL: Record<PackageManager, string> = { npm: 'npm (package-lock.json)', yarn: 'Yarn v1 (yarn.lock)', pnpm: 'pnpm (pnpm-lock.yaml)' };
+const INSTALL_COMMAND: Record<PackageManager, string> = { npm: 'npm ci', yarn: 'yarn install', pnpm: 'pnpm install' };
+const ADD_COMMAND: Record<PackageManager, string> = { npm: 'npm install -D', yarn: 'yarn add -D', pnpm: 'pnpm add -D' };
+
+function projectCheck(read: (file: string) => string | null, committedFirst: (present: PackageManager[]) => PackageManager | null): ProjectCheck {
     const manifestText = read('package.json');
-    if (manifestText === null) return [];
+    if (manifestText === null) return { rows: [], project: null };
     let manifest: RootManifest;
     try {
         manifest = JSON.parse(manifestText);
     } catch (error) {
-        return [{ level: 'warning', name: 'Project', detail: `package.json is not valid JSON: ${(error as Error).message}` }];
+        return { rows: [{ level: 'warning', name: 'Project', detail: `package.json is not valid JSON: ${(error as Error).message}` }], project: null };
     }
 
-    const packageLock = read('package-lock.json');
-    const yarnLock = read('yarn.lock');
-    const hasPackageLock = packageLock !== null;
-    const hasYarnLock = yarnLock !== null;
-    const choice = needsLockfileChoice(manifest, hasPackageLock, hasYarnLock);
-    let manager: PackageManager;
+    let lockfile: ProjectLockfile;
     try {
-        manager = detectPackageManager({ packageJson: manifest, hasPackageLock, hasYarnLock, committedFirst: choice ? committedFirst() : null });
+        lockfile = selectLockfile(manifest, read, committedFirst);
+        // A pnpm lockfile Ruckus cannot read (pnpm 7 and older) is reported here instead of on every branch
+        if (lockfile.manager === 'pnpm') parseLockGraph(lockfile.manager, manifest, lockfile.lockText);
     } catch (error) {
-        return [{ level: 'warning', name: 'Project', detail: `${(error as Error).message} Until then every branch reports "check could not run".` }];
+        return { rows: [{ level: 'warning', name: 'Project', detail: `${(error as Error).message} Until then every branch reports "check could not run".` }], project: null };
+    }
+    const { manager } = lockfile;
+    const pnpmWorkspace = manager === 'pnpm' && read('pnpm-workspace.yaml') !== null;
+
+    const version = manager === 'pnpm' ? `, lockfile ${pnpmLockfileVersion(lockfile.lockText)}` : '';
+    const label = manager === 'pnpm' ? `pnpm (pnpm-lock.yaml${version})` : MANAGER_LABEL[manager];
+    const rows: ProjectCheckRow[] = [lockfile.note
+        ? { level: 'warning', name: 'Project', detail: `${label}. ${lockfile.note}` }
+        : { level: 'info', name: 'Project', detail: label }];
+    if (pnpmWorkspace) {
+        rows.push({ level: 'info', name: 'Workspace', detail: 'pnpm workspace: every package is installed, scanned and compared; the impact report treats the root package.json as the project.' });
     }
 
-    const label = manager === 'yarn' ? 'Yarn v1 (yarn.lock)' : 'npm (package-lock.json)';
-    const rows: ProjectCheckRow[] = [choice
-        ? { level: 'warning', name: 'Project', detail: `${label}. ${bothLockfilesNote(manager)}` }
-        : { level: 'info', name: 'Project', detail: label }];
-
-    const ssh = sshDependencies(manager, manifest, (manager === 'yarn' ? yarnLock : packageLock)!);
+    const ssh = sshDependencies(manager, manifest, lockfile.lockText);
     if (ssh.length) {
-        const install = manager === 'yarn' ? 'yarn install' : 'npm ci';
         const list = ssh.map(d => `${d.name} (${displayUrl(d.url)}, in ${d.file})`).join('; ');
         rows.push({
             level: 'warning',
             name: 'SSH deps',
-            detail: `${ssh.length} dependenc${ssh.length === 1 ? 'y is' : 'ies are'} fetched over SSH: ${list}. Jenkins agents usually have no SSH key for these hosts, so '${install}' fails on every branch`
-                + `${manager === 'yarn' ? ' and Renovate cannot update yarn.lock' : ''}. Change ${ssh.length === 1 ? 'it' : 'them'} to an HTTPS address and commit the lockfile, `
-                + `for example ${manager === 'yarn' ? 'yarn add -D "git+https://github.com/owner/repo.git#ref"' : 'npm install -D "git+https://github.com/owner/repo.git#ref"'} for a GitHub repository.`
+            detail: `${ssh.length} dependenc${ssh.length === 1 ? 'y is' : 'ies are'} fetched over SSH: ${list}. Jenkins agents usually have no SSH key for these hosts, so '${INSTALL_COMMAND[manager]}' fails on every branch`
+                + `${manager === 'npm' ? '' : ` and Renovate cannot update ${LOCKFILES[manager]}`}. Change ${ssh.length === 1 ? 'it' : 'them'} to an HTTPS address and commit the lockfile, `
+                + `for example ${ADD_COMMAND[manager]} "git+https://github.com/owner/repo.git#ref" for a GitHub repository.`
         });
     }
-    return rows;
+    return { rows, project: { manifest, lockfile, pnpmWorkspace } };
 }
