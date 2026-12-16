@@ -94,7 +94,7 @@ const SSH_FAILURE = /Host key verification failed|Permission denied \(publickey|
 export function sshFailureHint(errorLines: string[] | undefined): string[] {
     if (!errorLines?.some(line => SSH_FAILURE.test(line))) return [];
     return ['**A dependency is fetched over SSH.** The Jenkins agent has no SSH key for that host, so the install fails there (it works on laptops that have one). '
-        + 'Change the dependency to an HTTPS address and commit the lockfile, for example `yarn add -D "github:owner/repo#ref"` for a GitHub repository (Yarn then downloads it over HTTPS), or an `https://` git URL. '
+        + 'Change the dependency to an HTTPS address and commit the lockfile, for example `yarn add -D "git+https://github.com/owner/repo.git#ref"` for a GitHub repository. Yarn v1 can resolve the `github:` shorthand over SSH. '
         + 'The "Prepare" stage lists every such dependency.', ''];
 }
 const NOISE = /^\s*(at |npm (WARN|notice)|\[exit code)|node_modules[\\/].*\.js:\d+/;

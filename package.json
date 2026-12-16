@@ -28,6 +28,7 @@
     "vitest": "^5.1.0"
   },
   "dependencies": {
+    "@sonar/scan": "5.1.0",
     "copyfiles": "^2.4.1",
     "prompts": "^2.4.2",
     "typescript": "^6.0.3"

@@ -6,6 +6,7 @@ import { runInfoCommand } from './commands/info.command';
 import { runConfigCommand } from './commands/config.command';
 import { runCreateCommand } from './commands/create.command';
 import { runRenovateCommand } from './commands/renovate.command';
+import { runSonarQubeCommand } from './commands/sonarqube.command';
 import { runDoctorCommand } from './commands/doctor.command';
 import { runCreateTest, parseCreateTestArgs} from './commands/create-test-command';
 import { runInspectComponent, parseInspectComponentArgs } from './commands/inspect-component-command';
@@ -23,7 +24,7 @@ function getVersion(): string {
     }
 }
 
-function main() {
+async function main() {
     const args = process.argv.slice(2);
     const command = args[0];
     const subCommand = args[1];
@@ -88,7 +89,10 @@ function main() {
             );
             process.exit(1);       
         case 'renovate':
-            runRenovateCommand(args.slice(1));
+            await runRenovateCommand(args.slice(1));
+            break;
+        case 'sonarqube':
+            await runSonarQubeCommand(args.slice(1));
             break;
         case 'doctor':
             runDoctorCommand();
@@ -102,8 +106,4 @@ function main() {
 }
 
 // Menangkap error global jika ada fungsi yang gagal (uncaught exception)
-try {
-    main();
-} catch (error) {
-    handleError(error as Error);
-}
+main().catch((error) => handleError(error as Error));

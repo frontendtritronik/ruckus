@@ -8,7 +8,7 @@ A simple Command Line Interface (CLI) built with Node.js and TypeScript.
 
 ## Setup & Installation
 
-Use the package manager your project already uses: look for `yarn.lock` (Yarn) or `package-lock.json` (npm) in the project root. Running npm in a Yarn project (or the other way round) adds a second lockfile.
+Use the package manager your project already uses: look for `pnpm-lock.yaml` (pnpm), `yarn.lock` (Yarn), or `package-lock.json` (npm) in the project root. Running a different package manager adds a second lockfile.
 
 **npm projects** (`package-lock.json`):
 
@@ -25,19 +25,27 @@ Use the package manager your project already uses: look for `yarn.lock` (Yarn) o
    npm install --save-dev git+https://github.com/frontendtritronik/ruckus.git#main --force
    ```
 
-**Yarn v1 projects** (`yarn.lock`):
+**Yarn projects** (`yarn.lock`):
 
 1. Install:
    ```bash
-   yarn add -D "github:frontendtritronik/ruckus#main"
+   yarn add -D "git+https://github.com/frontendtritronik/ruckus.git#main"
    ```
-   Yarn then downloads it over HTTPS. Don't use a `git+ssh://` or `git@github.com:` address: it works on laptops with an SSH key, but `yarn install` fails on the Jenkins agent, which has none.
+   Use the full `git+https://` address. With Yarn, the `github:` shorthand can write a `git+ssh://` URL to `yarn.lock`; `yarn install` then fails on a Jenkins agent without an SSH key. Running `npm install` in a Yarn project does not update `yarn.lock`.
 2. Update:
    ```bash
    yarn upgrade ruckus
    ```
 
-Check `yarn.lock` after installing: the `resolved` line of `ruckus` should start with `https://`.
+Check `yarn.lock` after installing: the `resolved` line of `ruckus` should start with `git+https://`.
+
+**pnpm projects** (`pnpm-lock.yaml`):
+
+```bash
+pnpm add -D "git+https://github.com/frontendtritronik/ruckus.git#main"
+```
+
+Commit the updated `pnpm-lock.yaml`. Ruckus CLI commands can run in pnpm projects, but `ruckus renovate` currently supports only npm and Yarn v1 lockfiles.
 
 *Note: The CLI will automatically compile itself upon installation via the `prepare` script.*
 
@@ -377,6 +385,19 @@ Trivy and its vulnerability database (about 1.9 GB unpacked) are stored there on
 - If another run (usually the Jenkins job) marked checks as running in the last 30 minutes, `check` stops before changing anything: two runs at once would post conflicting statuses. Wait for it to finish. If no other run is active (for example you stopped a `check` with Ctrl+C), run again with `--force`. A `--dry-run` never stops for this.
 - It can take a while: every branch is installed, tested and built. Commits that already passed in Jenkins (or in an earlier `check`) are not built again.
 
+## SonarQube Server
+
+Connect the current project to a company SonarQube Server:
+
+```sh
+ruckus sonarqube init --url https://sonarqube.company.example --project-key my-project
+ruckus sonarqube scan
+```
+
+`init` saves the server URL and project key in the current project's `ruckus.json` (or prompts for them if omitted). It can also save an analysis token in Ruckus's local credential store for scans from this computer. The token is never written to `ruckus.json`. In CI, provide `SONAR_TOKEN` as a secret; it takes precedence over the local token. The CI agent must be able to reach the server. `scan` uses the bundled official SonarScanner for NPM and needs Node.js 22.12 or newer. For SonarQube 8, run `ruckus sonarqube scan --legacy` to use the older `sonar.login` authentication path. It scans the current directory and returns the scanner's exit code. SonarQube project settings, including sources, exclusions and coverage report paths, can be placed in `sonar-project.properties` in the project root.
+
+For TypeScript coverage, generate an LCOV report before `scan` and set `sonar.javascript.lcov.reportPaths` to its path. A scan sends analysis to SonarQube; branch and pull request analysis depend on the server edition and CI setup.
+
 ## Jenkins Automation for Renovate
 
 `ruckus renovate automate` opens a pull request that adds `Jenkinsfile.renovate` to your development branch. The file contains everything Jenkins needs: the cron trigger you chose in `init`, the Node.js 24 tool, the Renovate settings and the Ruckus checks. Nothing is committed to `main`, and no `renovate.json` is needed. If the repository's default branch has a Renovate config file, delete it: its settings override the Jenkinsfile's, and a `prCreation` setting in it (Ruckus v1 wrote one) lets Renovate open PRs without waiting for the checks.
@@ -616,7 +637,7 @@ Because Renovate commits under its own bot identity, it sees your commit and lea
 | `[✗] Trivy ... does not match its published checksum` | The download was changed on the way, often by a proxy that rewrites downloads. It was not used. Ask IT about the proxy, or install Trivy on the agent (Step 1b). |
 | `[✗] Repo ... branch 'dev' does not exist` | The development branch was renamed or deleted. The job stops before Renovate runs, because Renovate would otherwise delete every `renovate/*` branch and close their PRs. Run `ruckus renovate automate` again. |
 | `[✗] git ... (needs 2.31 or newer)` | Update Git for Windows (or git) on the agent. |
-| `[!] SSH deps ... fetched over SSH` in Prepare | The lockfile fetches a dependency with a `git+ssh://` or `git@host:` address. The agent has no SSH key, so install fails on every branch (the branches show "development branch broken"). Re-add the dependency over HTTPS (for GitHub with Yarn: `yarn add -D "github:owner/repo#ref"`), check that the lockfile's `resolved` line starts with `https://`, and commit. |
+| `[!] SSH deps ... fetched over SSH` in Prepare | The lockfile fetches a dependency with a `git+ssh://` or `git@host:` address. The agent has no SSH key, so install fails on every branch (the branches show "development branch broken"). Re-add the dependency over HTTPS (for GitHub with Yarn: `yarn add -D "git+https://github.com/owner/repo.git#ref"`), check that the lockfile's `resolved` line starts with `git+https://`, and commit. |
 | `[!] Project ... Both package-lock.json and yarn.lock exist` in Prepare | Someone ran the other package manager once. Ruckus uses the lockfile that was committed first and keeps working, but Renovate updates both lockfiles. Delete the other one, or set `"packageManager"` in `package.json` (for example `"yarn@1.22.22"`). |
 | `ruckus/cve-delta` red with "Trivy ... failed" or a database error | The agent cannot download the vulnerability database. Allow outbound access to `mirror.gcr.io` / `ghcr.io`, or ask the administrator about a mirror. |
 | A commit stays on "pending" | The run was interrupted (stopped, timed out, agent restarted) before the "decide and post statuses" stage, or the results could not be posted even after retries. No PR opens while a check is pending; the next run replaces the statuses. Use `RECHECK_BRANCH` to fix it right away. |

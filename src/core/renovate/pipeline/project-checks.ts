@@ -122,7 +122,7 @@ function projectRows(read: (file: string) => string | null, committedFirst: () =
             name: 'SSH deps',
             detail: `${ssh.length} dependenc${ssh.length === 1 ? 'y is' : 'ies are'} fetched over SSH: ${list}. Jenkins agents usually have no SSH key for these hosts, so '${install}' fails on every branch`
                 + `${manager === 'yarn' ? ' and Renovate cannot update yarn.lock' : ''}. Change ${ssh.length === 1 ? 'it' : 'them'} to an HTTPS address and commit the lockfile, `
-                + `for example ${manager === 'yarn' ? 'yarn add -D "github:owner/repo#ref"' : 'npm install -D "github:owner/repo#ref"'} for a GitHub repository.`
+                + `for example ${manager === 'yarn' ? 'yarn add -D "git+https://github.com/owner/repo.git#ref"' : 'npm install -D "git+https://github.com/owner/repo.git#ref"'} for a GitHub repository.`
         });
     }
     return rows;
