@@ -14,12 +14,18 @@ import type {
   MockBehaviorOverride,
   ModuleMockModel,
   SetupModel,
+  SkippedScenarioModel,
   TestFileModel,
   TestScenarioModel,
+  TestWrapperModel,
   UserActionModel,
 } from '../model/test-model.js';
 import { rebaseModuleSpecifier } from '../renderer/import-path.js';
-import { isVisible } from './visibility.js';
+import { isVisible, withRenderEnv } from './visibility.js';
+import { browserApiStubs } from './browser-stubs.js';
+import { addPageHookClickScenarios, pageHookDefault, pageHookEnv, pageHookRefusals } from './page-hook-scenarios.js';
+import { evidenceAt, visibilityConfidence } from './evidence.js';
+import { MODEL_VERSION } from '../model/component-model.js';
 
 export interface IntermediateScenarioPlanResult {
   testFileModel: TestFileModel | null;
@@ -41,24 +47,43 @@ export function planIntermediateScenarios(
     };
   }
 
+  // Mocked project hooks whose result the component reads return a resting value built
+  // from their type; a result that cannot be built safely refuses the test.
+  const pageHooks = component.pageHooks ?? [];
+  const refusals = pageHookRefusals(pageHooks);
+  if (refusals.length > 0) {
+    return { testFileModel: null, diagnostics: [...diagnostics, ...refusals] };
+  }
+
   const moduleMocks = buildModuleMocks(component, testFilePath);
   const imports = buildFileImports(component, componentImportPath, moduleMocks);
-  const setup: SetupModel[] =
-    moduleMocks.length > 0 ? [{ statement: 'vi.clearAllMocks();' }] : [];
+  const setup: SetupModel[] = [
+    ...browserApiStubs(component, 'relative'),
+    ...(moduleMocks.length > 0 ? [{ statement: 'vi.clearAllMocks();' }] : []),
+  ];
+  // A test's override of a hook's result must not leak into the next test
+  for (const binding of pageHooks) {
+    const value = pageHookDefault(binding);
+    if (value) setup.push({ statement: `vi.mocked(${binding.hookName}).mockReturnValue((${value}) as any);` });
+  }
 
+  const view = withRenderEnv(component, pageHookEnv(pageHooks));
   const scenarios: TestScenarioModel[] = [];
+  const skipped: SkippedScenarioModel[] = [];
 
   // 1-6. props, conditionals, lists, forms, buttons, local state transitions
-  addIntermediateCoreScenarios(component, scenarios);
+  addIntermediateCoreScenarios(view, scenarios, skipped);
+  addPageHookClickScenarios(view, pageHooks, scenarios, skipped);
 
   // 7. mocked-dependency & async-states: loading, success, and error flows
-  addAsyncFlowScenarios(component, moduleMocks, scenarios);
+  addAsyncFlowScenarios(view, moduleMocks, scenarios, skipped);
 
   // Baseline smoke scenario if no specific observable assertions were generated
   if (scenarios.length === 0) {
     const base = buildRequiredPropsAndArrangement(component.props);
     scenarios.push({
       title: `renders ${component.name}`,
+      evidence: [evidenceAt(component, 'component-render', component)],
       props: base.props,
       arrangement: base.arrangement,
       actions: [],
@@ -66,8 +91,12 @@ export function planIntermediateScenarios(
     });
   }
 
+  const formHost = formHostWrapper(component.props);
+  if (formHost) imports.push({ from: 'react-hook-form', named: ['FormProvider', 'useForm'] });
+
   return {
     testFileModel: {
+      modelVersion: MODEL_VERSION,
       componentName: component.name,
       componentImportPath,
       testType: 'unit',
@@ -76,6 +105,8 @@ export function planIntermediateScenarios(
       scenarios,
       diagnostics,
       moduleMocks,
+      wrappers: formHost ? [formHost] : undefined,
+      skipped: uniqueSkips(skipped, scenarios).length > 0 ? uniqueSkips(skipped, scenarios) : undefined,
     },
     diagnostics,
   };
@@ -87,18 +118,19 @@ export function planIntermediateScenarios(
  */
 export function addIntermediateCoreScenarios(
   component: ComponentModel,
-  scenarios: TestScenarioModel[]
+  scenarios: TestScenarioModel[],
+  skipped: SkippedScenarioModel[]
 ): void {
   // 1. render-value: required displayed props (primitives, unions, object fields)
-  addDisplayedPropScenarios(component, scenarios);
+  addDisplayedPropScenarios(component, scenarios, skipped);
   // 2. conditional-and & ternary-branch: && and ? : branches
-  addConditionalScenarios(component, scenarios);
+  addConditionalScenarios(component, scenarios, skipped);
   // 3. list-map: .map() array rendering
-  addListRenderScenarios(component, scenarios);
+  addListRenderScenarios(component, scenarios, skipped);
   // 4. form-interaction: typing into controls & submitting forms
   addFormInteractionScenarios(component, scenarios);
   // 5. button click callbacks & boolean disabled props
-  addButtonScenarios(component, scenarios);
+  addButtonScenarios(component, scenarios, skipped);
   // 6. state-transition: local useState toggling button disabled state
   addStateTransitionScenarios(component, scenarios);
 }
@@ -138,16 +170,26 @@ function buildModuleMocks(component: ComponentModel, testFilePath?: string): Mod
   const kindOf = (specifier: string): 'async-fn' | 'hook' | 'fn' =>
     asyncDeps.has(specifier) ? 'async-fn' : /^use[A-Z]/.test(specifier) ? 'hook' : 'fn';
 
+  const pageDefaults = new Map(
+    (component.pageHooks ?? []).map((b) => [b.hookName, pageHookDefault(b)] as const)
+  );
+  // `<BreadcrumbContext.Provider>`: imports rendered through a member tag stay real
+  const memberTagObjects = new Set(component.dependencies.flatMap((d) => d.keepReal ?? []));
   return component.dependencies
-    .filter((dep) => dep.specifiers.length > 0)
+    .filter((dep) => dep.specifiers.some((s) => !memberTagObjects.has(s)))
     .map((dep) => ({
+      partial: dep.partialMock || (dep.keepReal?.length ?? 0) > 0 || undefined,
       // vi.mock resolves relative to the test file, which may live elsewhere (--output)
       modulePath: testFilePath
         ? rebaseModuleSpecifier(dep.source, component.sourcePath, testFilePath)
         : dep.source,
       namedExports: dep.specifiers
-        .filter((specifier) => specifier !== dep.defaultSpecifier)
-        .map((specifier) => ({ name: specifier, kind: kindOf(specifier) })),
+        .filter((specifier) => specifier !== dep.defaultSpecifier && !memberTagObjects.has(specifier))
+        .map((specifier) => ({
+          name: specifier,
+          kind: kindOf(specifier),
+          defaultReturnExpression: pageDefaults.get(specifier),
+        })),
       // `import api from './api'` needs `default` in the mock factory, not a named `api`
       defaultExport: dep.defaultSpecifier
         ? { name: dep.defaultSpecifier, kind: kindOf(dep.defaultSpecifier) }
@@ -157,7 +199,8 @@ function buildModuleMocks(component: ComponentModel, testFilePath?: string): Mod
 
 function addDisplayedPropScenarios(
   component: ComponentModel,
-  scenarios: TestScenarioModel[]
+  scenarios: TestScenarioModel[],
+  skipped: SkippedScenarioModel[]
 ): void {
   const propByName = new Map(component.props.map((p) => [p.name, p]));
   const seenTargets = new Set<string>();
@@ -165,20 +208,40 @@ function addDisplayedPropScenarios(
   const baseline = buildRequiredPropsAndArrangement(component.props);
   for (const el of component.elements) {
     if (!el.boundProp) continue;
-    if (!isRenderedWith(el.visibleWhen, component, baseline.props)) continue;
+    const [rootName, boundField] = el.boundProp.split('.');
+    const root = propByName.get(rootName ?? '');
+    const asserted = boundField
+      ? root?.required && root.kind === 'object'
+      : root?.required && root.kind !== 'function' && root.type !== 'boolean';
+    if (!asserted || seenTargets.has(el.boundProp)) continue;
+    const title = `renders ${el.boundProp}`;
+    // `({count} permissions)`: the value is part of a longer text, so an exact match on it fails
+    if (el.mixedText) {
+      skipped.push({ title, reason: MIXED_TEXT_REASON });
+      continue;
+    }
+    if (!isRenderedWith(el.visibleWhen, component, baseline.props)) {
+      skipped.push({ title, reason: hiddenReason(el.visibleWhen) });
+      continue;
+    }
 
     // Direct prop binding (e.g. boundProp === 'title')
     if (propByName.has(el.boundProp)) {
       const prop = propByName.get(el.boundProp)!;
-      if (!prop.required || prop.kind === 'function' || prop.type === 'boolean') continue;
 
       const expectedText = getExpectedDisplayTextForProp(prop, 1);
-      if (!expectedText || seenTargets.has(el.boundProp)) continue;
+      if (!expectedText) continue;
       seenTargets.add(el.boundProp);
 
       const base = buildRequiredPropsAndArrangement(component.props);
+      // The same sample text in another prop (`columns[0].title`) would match twice
+      if (sampleTextElsewhere(expectedText, base.props, prop.name)) {
+        skipped.push({ title, reason: repeatedSampleReason(expectedText) });
+        continue;
+      }
       scenarios.push({
         title: `renders ${prop.name}`,
+        evidence: [evidenceAt(component, 'prop-render', el, visibilityConfidence(component, el.visibleWhen))],
         props: base.props,
         arrangement: base.arrangement,
         actions: [],
@@ -191,8 +254,6 @@ function addDisplayedPropScenarios(
     const [rootPropName, fieldName] = el.boundProp.split('.');
     if (rootPropName && fieldName && propByName.has(rootPropName)) {
       const rootProp = propByName.get(rootPropName)!;
-      if (!rootProp.required || rootProp.kind !== 'object') continue;
-      if (seenTargets.has(el.boundProp)) continue;
       seenTargets.add(el.boundProp);
 
       const field = rootProp.fields?.find((f) => f.name === fieldName);
@@ -201,8 +262,13 @@ function addDisplayedPropScenarios(
         : `Test ${fieldName}`;
 
       const base = buildRequiredPropsAndArrangement(component.props);
+      if (sampleTextElsewhere(expectedText, base.props, rootPropName)) {
+        skipped.push({ title, reason: repeatedSampleReason(expectedText) });
+        continue;
+      }
       scenarios.push({
         title: `renders ${el.boundProp}`,
+        evidence: [evidenceAt(component, 'prop-field-render', el, visibilityConfidence(component, el.visibleWhen))],
         props: base.props,
         arrangement: base.arrangement,
         actions: [],
@@ -212,23 +278,67 @@ function addDisplayedPropScenarios(
   }
 }
 
+const MIXED_TEXT_REASON =
+  'the value is part of a longer text (`({count} permissions)`), so an exact text match would fail.';
+
+function repeatedSampleReason(text: string): string {
+  return `its sample text "${text}" also appears in another prop, so the text would match more than once.`;
+}
+
+/** Why an element is not asserted: the condition it renders under is not true in the test. */
+export function hiddenReason(visibleWhen: string | undefined): string {
+  if (visibleWhen === 'false' || /(?:^|&& )false$/.test(visibleWhen ?? '')) {
+    return 'it is inside overlay content (a popover, dialog, menu or select) that is closed when the test renders.';
+  }
+  return `it is only rendered when \`${visibleWhen}\`, which the test's props and mocks do not make true.`;
+}
+
+/** One entry per title, the first reason found winning; none for a scenario generated after all. */
+export function uniqueSkips(skipped: SkippedScenarioModel[], scenarios: TestScenarioModel[]): SkippedScenarioModel[] {
+  const seen = new Set(scenarios.map((s) => s.title));
+  return skipped.filter((s) => (seen.has(s.title) ? false : (seen.add(s.title), true)));
+}
+
+function sampleTextElsewhere(text: string, props: GeneratedPropValue[], ownProp: string): boolean {
+  const literal = JSON.stringify(text);
+  return props.some((p) => p.name !== ownProp && p.expression.includes(literal));
+}
+
 function addConditionalScenarios(
   component: ComponentModel,
-  scenarios: TestScenarioModel[]
+  scenarios: TestScenarioModel[],
+  skipped: SkippedScenarioModel[]
 ): void {
   const propByName = new Map(component.props.map((p) => [p.name, p]));
 
   for (const cond of component.conditions) {
     const condProp = propByName.get(cond.conditionProp);
     if (!condProp) continue;
+    // Advanced found no value of the prop's type to pass, and a made-up one is not used
+    const valueless = [condProp, cond.boundProp ? propByName.get(cond.boundProp) : undefined].find((p) => p?.noValue);
+    if (valueless) {
+      skipped.push({
+        title: cond.kind === 'ternary' ? `renders truthy branch when ${cond.conditionProp} is true` : `renders ${cond.conditionProp} when provided`,
+        reason: `it needs a value for "${valueless.name}", and ${valueless.noValue}`,
+      });
+      continue;
+    }
 
     if (cond.kind === 'logical-and') {
       const targetProp = cond.boundProp ? propByName.get(cond.boundProp) : condProp;
+      // The branch's own text, or the prop it renders (`{note && <p>{note}</p>}`). A branch that
+      // shows neither (`{url && <img src={url} />}`, `{x && <b>{t('k')}</b>}`) has nothing to assert.
       const expectedText =
         cond.renderedText ??
-        (targetProp ? getExpectedDisplayTextForProp(targetProp, 1) : `Test ${cond.conditionProp}`);
+        (cond.boundProp && targetProp ? getExpectedDisplayTextForProp(targetProp, 1) : undefined);
 
-      if (!expectedText) continue;
+      if (!expectedText) {
+        skipped.push({
+          title: `renders ${cond.conditionProp} when provided`,
+          reason: 'the branch shows no text of its own (an image, icon or computed text), so there is nothing to find on screen.',
+        });
+        continue;
+      }
 
       // Shown branch
       const shownOverrides: Record<string, GeneratedPropValue> = {
@@ -241,6 +351,7 @@ function addConditionalScenarios(
 
       scenarios.push({
         title: `renders ${cond.conditionProp} when provided`,
+        evidence: [evidenceAt(component, 'conditional-render', cond)],
         props: shownBase.props,
         arrangement: shownBase.arrangement,
         actions: [],
@@ -258,6 +369,7 @@ function addConditionalScenarios(
 
       scenarios.push({
         title: `hides ${cond.conditionProp} when absent`,
+        evidence: [evidenceAt(component, 'conditional-render', cond)],
         props: hiddenBase.props,
         arrangement: hiddenBase.arrangement,
         actions: [],
@@ -292,6 +404,7 @@ function addTernaryScenarios(
 
   scenarios.push({
     title: `renders truthy branch when ${cond.conditionProp} is true`,
+    evidence: [evidenceAt(component, 'ternary-render', cond)],
     props: truthyBase.props,
     arrangement: truthyBase.arrangement,
     actions: [],
@@ -310,6 +423,7 @@ function addTernaryScenarios(
 
   scenarios.push({
     title: `renders falsy branch when ${cond.conditionProp} is false`,
+    evidence: [evidenceAt(component, 'ternary-render', cond)],
     props: falsyBase.props,
     arrangement: falsyBase.arrangement,
     actions: [],
@@ -319,17 +433,35 @@ function addTernaryScenarios(
 
 function addListRenderScenarios(
   component: ComponentModel,
-  scenarios: TestScenarioModel[]
+  scenarios: TestScenarioModel[],
+  skipped: SkippedScenarioModel[]
 ): void {
   const propByName = new Map(component.props.map((p) => [p.name, p]));
 
+  const seen = new Set<string>();
   for (const list of component.lists) {
     if (list.sourceKind !== 'prop') continue;
     const arrayProp = propByName.get(list.sourceName);
     if (!arrayProp || arrayProp.kind !== 'array') continue;
+    const key = `${list.sourceName}\0${list.itemVar}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const title = `renders items from ${list.sourceName}`;
+    if (!list.renderedTag) {
+      // items without an element of their own merge into one text
+      skipped.push({ title, reason: 'its items have no element of their own (a fragment or plain text), so their texts merge into one.' });
+      continue;
+    }
 
     const assertions: AssertionModel[] = [];
-    const displayFieldName = list.itemFields.find((f) => f !== 'id') ?? list.itemFields[0];
+    // The field shown as text; one used only in attributes (`key={item.id}`, `value=…`) is not on screen
+    const displayFieldName = list.displayFields
+      ? list.displayFields[0]
+      : (list.itemFields.find((f) => f !== 'id') ?? list.itemFields[0]);
+    if (list.displayFields && !displayFieldName && list.itemFields.length > 0) {
+      skipped.push({ title, reason: 'no field of its items is rendered as text (they are used in attributes only).' });
+      continue;
+    }
 
     if (displayFieldName && arrayProp.fields) {
       const field = arrayProp.fields.find((f) => f.name === displayFieldName);
@@ -339,21 +471,30 @@ function addListRenderScenarios(
           { kind: 'visible-text', target: getExpectedFieldDisplayText(field, 2) }
         );
       }
-    } else if (!displayFieldName) {
+    } else if (!displayFieldName && arrayItemsAreText(arrayProp)) {
       assertions.push(
         { kind: 'visible-text', target: `Test ${list.sourceName} 1` },
         { kind: 'visible-text', target: `Test ${list.sourceName} 2` }
       );
     }
 
-    if (assertions.length === 0) continue;
+    if (assertions.length === 0) {
+      skipped.push({ title, reason: `the type of the items of "${list.sourceName}" is not known, so their text cannot be predicted.` });
+      continue;
+    }
 
     const base = buildRequiredPropsAndArrangement(component.props, {
       [arrayProp.name]: buildDefaultPropValue(arrayProp, 1),
     });
+    // Inside a closed popover/dialog, or under a condition the test does not set
+    if (!isRenderedWith(list.visibleWhen, component, base.props)) {
+      skipped.push({ title, reason: hiddenReason(list.visibleWhen) });
+      continue;
+    }
 
     scenarios.push({
-      title: `renders items from ${list.sourceName}`,
+      title,
+      evidence: [evidenceAt(component, 'list-render', list, visibilityConfidence(component, list.visibleWhen))],
       props: base.props,
       arrangement: base.arrangement,
       actions: [],
@@ -426,6 +567,10 @@ function addFormInteractionScenarios(
 
   scenarios.push({
     title: `submits form and calls ${submitInteraction.handlerProp}`,
+    evidence: [
+      evidenceAt(component, 'form-submit', submitInteraction),
+      evidenceAt(component, 'submit-button', submitButton, visibilityConfidence(component, submitButton.visibleWhen)),
+    ],
     props: base.props,
     arrangement: base.arrangement,
     actions,
@@ -435,7 +580,8 @@ function addFormInteractionScenarios(
 
 function addButtonScenarios(
   component: ComponentModel,
-  scenarios: TestScenarioModel[]
+  scenarios: TestScenarioModel[],
+  skipped: SkippedScenarioModel[]
 ): void {
   const buttons = component.elements.filter((el) => el.role === 'button');
   const clickInteractions = component.interactions.filter(
@@ -447,7 +593,14 @@ function addButtonScenarios(
       buttons.find((b) => b.textContent === interaction.elementText) ?? buttons[0];
     const buttonName =
       interaction.elementText ?? matchingButton?.textContent ?? matchingButton?.labelText;
-    if (!buttonName || !interaction.handlerProp) continue;
+    if (!interaction.handlerProp) continue;
+    if (!buttonName) {
+      skipped.push({
+        title: `calls ${interaction.handlerProp} when clicked`,
+        reason: 'the clicked element has no fixed text or label (none, or text that depends on a condition or value) to find it by.',
+      });
+      continue;
+    }
 
     // Always pass the callback under test (optional callbacks would otherwise be omitted)
     const handlerMeta = component.props.find((p) => p.name === interaction.handlerProp);
@@ -456,7 +609,10 @@ function addButtonScenarios(
       overrides[handlerMeta.name] = buildDefaultPropValue(handlerMeta, 1);
     }
     const provided = buildRequiredPropsAndArrangement(component.props, overrides).props;
-    if (!isRenderedWith(interaction.visibleWhen, component, provided)) continue;
+    if (!isRenderedWith(interaction.visibleWhen, component, provided)) {
+      skipped.push({ title: `calls ${interaction.handlerProp} when clicked`, reason: hiddenReason(interaction.visibleWhen) });
+      continue;
+    }
     if (matchingButton?.disabledProp) {
       overrides[matchingButton.disabledProp] = {
         name: matchingButton.disabledProp,
@@ -467,6 +623,7 @@ function addButtonScenarios(
 
     scenarios.push({
       title: `calls ${interaction.handlerProp} when clicked`,
+      evidence: [evidenceAt(component, 'click-handler', interaction, visibilityConfidence(component, interaction.visibleWhen))],
       props: base.props,
       arrangement: base.arrangement,
       actions: [{ kind: 'click', targetQuery: buttonName, queryBy: 'role' }],
@@ -477,9 +634,16 @@ function addButtonScenarios(
   const baselineProps = buildRequiredPropsAndArrangement(component.props).props;
   for (const button of buttons) {
     if (!button.disabledProp) continue;
-    if (!isRenderedWith(button.visibleWhen, component, baselineProps)) continue;
+    const title = `disables button when ${button.disabledProp} is true`;
+    if (!isRenderedWith(button.visibleWhen, component, baselineProps)) {
+      skipped.push({ title, reason: hiddenReason(button.visibleWhen) });
+      continue;
+    }
     const buttonName = button.textContent ?? button.labelText;
-    if (!buttonName) continue;
+    if (!buttonName) {
+      skipped.push({ title, reason: 'the button has no fixed text or label (none, or text that depends on a condition or value) to find it by.' });
+      continue;
+    }
 
     const base = buildRequiredPropsAndArrangement(component.props, {
       [button.disabledProp]: { name: button.disabledProp, expression: 'true' },
@@ -487,6 +651,7 @@ function addButtonScenarios(
 
     scenarios.push({
       title: `disables button when ${button.disabledProp} is true`,
+      evidence: [evidenceAt(component, 'disabled-binding', button, visibilityConfidence(component, button.visibleWhen))],
       props: base.props,
       arrangement: base.arrangement,
       actions: [],
@@ -547,6 +712,10 @@ function addStateTransitionScenarios(
 
     scenarios.push({
       title: `toggles ${targetName} state when ${triggerName} is clicked`,
+      evidence: [
+        evidenceAt(component, 'state-disabled-binding', statefulDisabledButton),
+        evidenceAt(component, 'use-state', stateItem),
+      ],
       props: base.props,
       arrangement: base.arrangement,
       actions: [{ kind: 'click', targetQuery: triggerName, queryBy: 'role' }],
@@ -563,7 +732,8 @@ function addStateTransitionScenarios(
 export function addAsyncFlowScenarios(
   component: ComponentModel,
   moduleMocks: ModuleMockModel[],
-  scenarios: TestScenarioModel[]
+  scenarios: TestScenarioModel[],
+  skipped: SkippedScenarioModel[]
 ): void {
   const flow = component.asyncFlows[0];
   if (!flow || moduleMocks.length === 0) return;
@@ -573,7 +743,14 @@ export function addAsyncFlowScenarios(
 
   const base = buildRequiredPropsAndArrangement(component.props);
   const triggerActions = buildAsyncTriggerActions(component, flow, base.props);
-  if (!triggerActions) return; // the triggering control cannot be reached deterministically
+  if (!triggerActions) {
+    // the triggering control cannot be reached deterministically
+    skipped.push({
+      title: `loading, success and error states of ${depName}`,
+      reason: 'the control that starts the request cannot be found or is not on screen when the test renders.',
+    });
+    return;
+  }
 
   // 1. Loading state
   if (flow.loadingText) {
@@ -583,6 +760,7 @@ export function addAsyncFlowScenarios(
     };
     scenarios.push({
       title: `shows loading state while ${depName} is pending`,
+      evidence: [evidenceAt(component, 'async-flow-loading', flow)],
       props: base.props,
       arrangement: base.arrangement,
       mockOverrides: [loadingOverride],
@@ -607,6 +785,7 @@ export function addAsyncFlowScenarios(
 
   scenarios.push({
     title: `calls ${depName} and completes async flow`,
+    evidence: [evidenceAt(component, 'async-flow', flow)],
     props: base.props,
     arrangement: base.arrangement,
     mockOverrides: [successOverride],
@@ -623,6 +802,7 @@ export function addAsyncFlowScenarios(
     };
     scenarios.push({
       title: `shows error message when ${depName} fails`,
+      evidence: [evidenceAt(component, 'async-flow-error', flow)],
       props: base.props,
       arrangement: base.arrangement,
       mockOverrides: [errorOverride],
@@ -797,14 +977,60 @@ function buildDefaultPropValue(prop: PropModel, index: number): GeneratedPropVal
         const item2 = buildObjectLiteralExpression(prop.name, prop.fields, 2);
         return { name: prop.name, expression: `[${item1}, ${item2}]` };
       }
+      // Items of a type the analysis cannot see (`AntColumnType<T>[]`, `T[]`): an empty list
+      // is always type-correct, a list of strings is not
+      if (!arrayItemsAreText(prop)) return { name: prop.name, expression: prop.sample ?? '[]' };
       return {
         name: prop.name,
         expression: `[${JSON.stringify(`Test ${prop.name} 1`)}, ${JSON.stringify(`Test ${prop.name} 2`)}]`,
       };
 
-    default:
+    default: {
+      // A real form from the test's FormHost replaces this placeholder (see formHostWrapper)
+      if (formPropKind(prop.type)) return { name: prop.name, expression: 'undefined as any' };
+      // Components passed as props (`icon: LucideIcon`) render nothing
+      if (COMPONENT_TYPE.test(prop.type)) return { name: prop.name, expression: '() => null' };
+      if (REF_TYPE.test(prop.type)) return { name: prop.name, expression: '{ current: null }' };
+      // An element prop gets an element, not a string
+      if (/^(?:React\.)?ReactElement\b|^JSX\.Element$/.test(prop.type)) {
+        return { name: prop.name, expression: `<span>Test ${prop.name}</span>` };
+      }
+      if (prop.sample) return { name: prop.name, expression: prop.sample };
+      // Advanced never gets here for a prop it has no value for (`noValue`): required ones are
+      // refused and scenarios needing an optional one are skipped. Intermediate refuses the type.
       return { name: prop.name, expression: JSON.stringify(`Test ${prop.name}`) };
+    }
   }
+}
+
+const COMPONENT_TYPE =
+  /^(?:React\.)?(?:ComponentType|FC|FunctionComponent|ElementType|ComponentClass|ExoticComponent|ForwardRefExoticComponent|JSXElementConstructor)\b|^(?:LucideIcon|IconType|Icon|TablerIcon|PhosphorIcon)$/;
+const REF_TYPE = /^(?:React\.)?(?:RefObject|MutableRefObject|Ref|RefCallback)\b/;
+
+/** `form: UseFormReturn<…>` / `control: Control<…>` (react-hook-form): only a real form works. */
+/** `string[]`, `ReactNode[]`, `Array<string>`: items a sample string can stand in for. */
+export function arrayItemsAreText(prop: PropModel): boolean {
+  const element = prop.type.replace(/^Array<(.*)>$/s, '$1').replace(/\[\]$/, '').replace(/^\((.*)\)$/s, '$1').trim();
+  return /^(?:string|(?:React\.)?ReactNode|(?:React\.)?ReactElement|JSX\.Element)$/.test(element) || prop.type === 'unknown';
+}
+
+function formPropKind(type: string): 'form' | 'control' | undefined {
+  if (/^UseFormReturn\b/.test(type)) return 'form';
+  if (/^Control\b/.test(type)) return 'control';
+  return undefined;
+}
+
+/**
+ * Props that need a real react-hook-form instance get one from a small host component
+ * that calls useForm() and passes it in. Returns the wrapper, or undefined if none is needed.
+ */
+export function formHostWrapper(props: PropModel[]): TestWrapperModel | undefined {
+  const formProps: Record<string, 'form' | 'control'> = {};
+  for (const prop of props) {
+    const kind = formPropKind(prop.type);
+    if (kind) formProps[prop.name] = kind;
+  }
+  return Object.keys(formProps).length > 0 ? { kind: 'form-provider', formProps } : undefined;
 }
 
 function buildObjectLiteralExpression(

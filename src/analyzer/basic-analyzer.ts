@@ -9,7 +9,8 @@ import type {
   StateModel,
 } from '../model/component-model.js';
 import { createDiagnostic, type Diagnostic } from '../model/diagnostic.js';
-import { getJsxTagName, type ComponentFunction } from './core/ast-utils.js';
+import { getJsxTagName, linesOf, type ComponentFunction } from './core/ast-utils.js';
+import { MODEL_VERSION } from '../model/component-model.js';
 import { compoundPartDiagnostic, locateExportedComponent } from './core/component-locator.js';
 import { classifyPropSyntax, resolvePropsTypeMembers } from './core/props.js';
 
@@ -52,6 +53,8 @@ export function analyzeBasicComponent(sourceFile: ts.SourceFile): ComponentModel
   analyzeBasicJsx(body, sourceFile, elements, interactions, conditions, diagnostics);
 
   return {
+    modelVersion: MODEL_VERSION,
+    lines: linesOf(component.node),
     name: component.name,
     sourcePath: sourceFile.fileName,
     exportKind: component.exportKind,
@@ -75,6 +78,7 @@ function emptyModel(
   diagnostics: Diagnostic[]
 ): ComponentModel {
   return {
+    modelVersion: MODEL_VERSION,
     name: 'UnknownComponent',
     sourcePath,
     exportKind: 'named',
@@ -129,7 +133,7 @@ function extractBasicProps(
   const firstParam = fnNode.parameters[0];
   if (!firstParam?.type) return [];
 
-  const members = resolvePropsTypeMembers(firstParam.type, sourceFile);
+  const members = resolvePropsTypeMembers(firstParam.type, sourceFile, 'local');
   if (!members) {
     diagnostics.push(
       createDiagnostic(
@@ -157,7 +161,7 @@ function extractBasicProps(
         )
       );
     }
-    props.push({ name, type: rawType, required: !member.questionToken, kind });
+    props.push({ name, type: rawType, required: !member.questionToken, kind, lines: linesOf(member) });
   }
   return props;
 }
@@ -229,6 +233,7 @@ function analyzeBasicJsx(
           renderedTag: getJsxTagName(right),
           renderedText: childInfo.staticText,
           boundProp: childInfo.boundProp,
+          lines: linesOf(node),
         });
         return;
       }
@@ -267,6 +272,7 @@ function analyzeBasicJsx(
             elementTag: tag,
             elementText: childInfo.staticText,
             handlerProp: value.text,
+            lines: linesOf(attr),
           });
         }
       }
@@ -278,6 +284,7 @@ function analyzeBasicJsx(
         boundProp: childInfo.boundProp,
         hasDisabledAttr,
         disabledProp,
+        lines: linesOf(node),
       });
     }
 

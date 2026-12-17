@@ -7,6 +7,7 @@ import type {
   TestScenarioModel,
   TestWrapperModel,
   UserActionModel,
+  ScenarioEvidence,
 } from '../model/test-model.js';
 
 const FRAMEWORK_MODULES = new Set([
@@ -27,10 +28,13 @@ export function renderVitestFile(model: TestFileModel): string {
 
   // 1. Runner & testing library imports (deduplicated)
   lines.push(...renderHeaderImports(model));
-  const hasFormProvider = Boolean(model.wrappers?.some((w) => w.kind === 'form-provider'));
+  const formHost = model.wrappers?.find((w) => w.kind === 'form-provider');
+  const hasFormProvider = Boolean(formHost);
+  const formProps = Object.entries(formHost?.formProps ?? {});
   if (hasWrappers) {
+    if (formProps.length > 0) lines.push(`import { cloneElement } from 'react';`);
     lines.push(
-      hasFormProvider
+      hasFormProvider && formProps.length === 0
         ? `import type { ReactElement, ReactNode } from 'react';`
         : `import type { ReactElement } from 'react';`
     );
@@ -52,7 +56,19 @@ export function renderVitestFile(model: TestFileModel): string {
   lines.push('');
   lines.push(`describe(${singleQuote(model.componentName)}, () => {`);
 
-  if (hasFormProvider) {
+  if (hasFormProvider && formProps.length > 0) {
+    // The component takes the form as a prop: the host creates a real one and passes it in
+    const passed = formProps
+      .map(([prop, kind]) => `${prop}: ${kind === 'form' ? 'methods' : 'methods.control'}`)
+      .join(', ');
+    const names = formProps.map(([prop]) => `\`${prop}\``).join(' and ');
+    lines.push(`  // useForm() must run inside a component: FormHost passes a real form as ${names}`);
+    lines.push('  function FormHost({ children }: { children: ReactElement }) {');
+    lines.push('    const methods = useForm();');
+    lines.push(`    return <FormProvider {...methods}>{cloneElement(children as ReactElement<any>, { ${passed} })}</FormProvider>;`);
+    lines.push('  }');
+    lines.push('');
+  } else if (hasFormProvider) {
     // useForm() must run inside a component, so the form gets a small host
     lines.push('  function FormHost({ children }: { children: ReactNode }) {');
     lines.push('    const methods = useForm();');
@@ -338,7 +354,10 @@ function renderScenario(
     scenario.assertions.some((a) => a.kind.startsWith('async-'));
 
   const asyncPrefix = isAsync ? 'async ' : '';
-  const lines: string[] = [`  it(${singleQuote(scenario.title)}, ${asyncPrefix}() => {`];
+  const lines: string[] = [
+    `  // Evidence: ${scenario.evidence.map(formatEvidence).join('; ')}`,
+    `  it(${singleQuote(scenario.title)}, ${asyncPrefix}() => {`,
+  ];
 
   // Arrange: local spies / setup statements
   for (const setupItem of scenario.arrangement) {
@@ -497,4 +516,11 @@ function renderAssertion(assertion: AssertionModel): string {
     default:
       throw new Error(`Unsupported assertion kind: ${String(assertion.kind)}`);
   }
+}
+
+/** `click-handler at LoginForm.tsx:24-31 (high)`: the file name only, so output is the same on every machine. */
+function formatEvidence(evidence: ScenarioEvidence): string {
+  const file = evidence.file.split(/[\\/]/).pop();
+  const { start, end } = evidence.lines;
+  return `${evidence.pattern} at ${file}:${start === end ? start : `${start}-${end}`} (${evidence.confidence})`;
 }

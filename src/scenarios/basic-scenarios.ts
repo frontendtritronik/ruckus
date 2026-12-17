@@ -5,6 +5,8 @@ import type {
   TestFileModel,
   TestScenarioModel,
 } from '../model/test-model.js';
+import { MODEL_VERSION } from '../model/component-model.js';
+import { evidenceAt } from './evidence.js';
 
 function defaultTextForProp(propName: string): string {
   return `Test ${propName}`;
@@ -48,8 +50,10 @@ export function planBasicScenarios(
       const propMeta = component.props.find((p) => p.name === displayedProp);
       const expectedText =
         propMeta?.type === 'number' ? '1' : defaultTextForProp(displayedProp);
+      const shownBy = component.elements.find((el) => el.boundProp === displayedProp);
       scenarios.push({
         title: `renders ${displayedProp}`,
+        evidence: [evidenceAt(component, 'prop-render', shownBy)],
         props: baseProps,
         arrangement: [],
         actions: [],
@@ -60,6 +64,7 @@ export function planBasicScenarios(
     const firstStatic = component.elements.find((el) => el.textContent)!;
     scenarios.push({
       title: `renders ${component.name}`,
+      evidence: [evidenceAt(component, 'static-text', firstStatic)],
       props: baseProps,
       arrangement: [],
       actions: [],
@@ -89,6 +94,7 @@ export function planBasicScenarios(
 
     scenarios.push({
       title: `renders ${cond.conditionProp} when provided`,
+      evidence: [evidenceAt(component, 'conditional-render', cond)],
       props: withConditionProps,
       arrangement: [],
       actions: [],
@@ -102,6 +108,7 @@ export function planBasicScenarios(
 
     scenarios.push({
       title: `hides ${cond.conditionProp} when absent`,
+      evidence: [evidenceAt(component, 'conditional-render', cond)],
       props: withoutConditionProps,
       arrangement: [],
       actions: [],
@@ -128,6 +135,7 @@ export function planBasicScenarios(
     const buttonLabel = interaction.elementText ?? 'button';
     scenarios.push({
       title: `calls ${interaction.handlerProp} when clicked`,
+      evidence: [evidenceAt(component, 'click-handler', interaction)],
       props: enabledProps,
       arrangement: [],
       actions: [{ kind: 'click', targetQuery: buttonLabel }],
@@ -144,6 +152,7 @@ export function planBasicScenarios(
       });
       scenarios.push({
         title: `disables the button when ${el.disabledProp}`,
+        evidence: [evidenceAt(component, 'disabled-binding', el)],
         props: disabledProps,
         arrangement: [],
         actions: [],
@@ -159,6 +168,7 @@ export function planBasicScenarios(
 
   return {
     testFileModel: {
+      modelVersion: MODEL_VERSION,
       componentName: component.name,
       componentImportPath,
       testType: 'unit',

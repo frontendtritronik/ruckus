@@ -37,6 +37,12 @@ export interface HookModuleAnalysis {
   passthrough?: boolean;
   /** Server state: what transforms the result first (`authAdapter`, `toLoginResultModel`). */
   transformedBy?: string;
+  /**
+   * Server state: the hook returns the query/mutation result (`return useQuery(…)`,
+   * `return { ...query, extra }`). `false` for a page hook that only uses one inside and
+   * returns its own object (`{ form, handleSubmit }`): unit tests mock it as a page hook.
+   */
+  returnsResult?: boolean;
 }
 
 /**
@@ -439,6 +445,7 @@ export function analyzeHookModule(hookName: string, moduleFile: string): HookMod
     return {
       moduleFile,
       kind: 'server-state',
+      returnsResult: returnsServerState(decl, serverStateCalls),
       networkBoundaries: boundaries,
       passthrough: flow.passthrough,
       transformedBy: flow.transformedBy,
@@ -464,4 +471,37 @@ export function analyzeHookModule(hookName: string, moduleFile: string): HookMod
     networkBoundaries: [],
     unresolvedReason: `"${hookName}" does not match a supported pattern (TanStack Query hook or Zustand store).`,
   };
+}
+
+/** Whether the hook returns one of its useQuery/useMutation results (whole or spread). */
+function returnsServerState(
+  decl: { body?: ts.Node; initializer?: ts.Expression },
+  calls: ts.CallExpression[]
+): boolean {
+  const body = decl.body;
+  if (!body) return true; // not a function body we can read: keep the server-state reading
+  const returned: ts.Expression[] = [];
+  if (!ts.isBlock(body)) returned.push(body as ts.Expression);
+  else {
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node)) return;
+      if (ts.isReturnStatement(node) && node.expression) returned.push(node.expression);
+      ts.forEachChild(node, visit);
+    };
+    body.statements.forEach(visit);
+  }
+  const isResult = (expr: ts.Expression): boolean => {
+    let e = expr;
+    while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) e = e.expression;
+    if (ts.isCallExpression(e)) return calls.includes(e);
+    if (ts.isIdentifier(e)) {
+      const holder = calls.find((c) => ts.isVariableDeclaration(c.parent) && ts.isIdentifier(c.parent.name) && c.parent.name.text === e.text);
+      return Boolean(holder);
+    }
+    if (ts.isObjectLiteralExpression(e)) {
+      return e.properties.some((p) => ts.isSpreadAssignment(p) && isResult(p.expression));
+    }
+    return false;
+  };
+  return returned.some(isResult);
 }

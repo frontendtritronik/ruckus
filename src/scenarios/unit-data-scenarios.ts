@@ -1,5 +1,8 @@
 import type { ComponentModel, HookBindingModel, NavigationModel } from '../model/component-model.js';
-import type { AssertionModel, SkippedScenarioModel, TestScenarioModel, UserActionModel } from '../model/test-model.js';
+import type { AssertionModel, ScenarioEvidence, SkippedScenarioModel, TestScenarioModel, UserActionModel } from '../model/test-model.js';
+import { evidenceAt, fixtureConfidence } from './evidence.js';
+
+type ScenarioExtra = Partial<TestScenarioModel> & { evidence: ScenarioEvidence[] };
 import { emptyVariant, envValue, fixtureCode } from '../analyzer/core/fixture-value.js';
 import { buildRequiredPropsAndArrangement } from './intermediate-scenarios.js';
 import { buildSubmitActions } from './shared.js';
@@ -50,8 +53,9 @@ export function addUnitDataScenarios(
 ): void {
   const base = buildRequiredPropsAndArrangement(view.props);
   const env: RenderEnv = view.renderEnv ?? {};
-  const scenario = (title: string, extra: Partial<TestScenarioModel>): TestScenarioModel => ({
+  const scenario = (title: string, extra: ScenarioExtra): TestScenarioModel => ({
     title,
+    evidence: extra.evidence,
     props: base.props,
     arrangement: [...base.arrangement, ...(extra.arrangement ?? [])],
     actions: extra.actions ?? [],
@@ -76,6 +80,7 @@ export function addUnitDataScenarios(
     if (shown.length > 0) {
       scenarios.push(
         scenario(`renders the data ${q.hookName} returns`, {
+          evidence: [evidenceAt(view, 'query-hook-data', q, fixtureConfidence(fx))],
           mockOverrides: [{ exportName: q.hookName, behavior: 'return', valueExpression: queryReturn(fixtureCode(fx.value)) }],
           assertions: shown.map(toAssertion),
         })
@@ -95,6 +100,7 @@ export function addUnitDataScenarios(
       if (emptyOnly.length > 0) {
         scenarios.push(
           scenario(`renders the empty state when ${q.hookName} returns no items`, {
+            evidence: [evidenceAt(view, 'query-hook-empty', q, fixtureConfidence(fx))],
             mockOverrides: [{ exportName: q.hookName, behavior: 'return', valueExpression: queryReturn(fixtureCode(empty)) }],
             assertions: emptyOnly.map(toAssertion),
           })
@@ -115,6 +121,7 @@ export function addUnitDataScenarios(
     const data = fx?.value !== undefined ? fixtureCode(fx.value) : 'undefined';
     scenarios.push(
       scenario(`shows the result when ${m.hookName} succeeds`, {
+        evidence: [evidenceAt(view, 'mutation-hook-result', m, fx?.value !== undefined ? fixtureConfidence(fx) : 'high')],
         mockOverrides: [
           {
             exportName: m.hookName,
@@ -140,7 +147,7 @@ function addDependentScenarios(
   view: ComponentModel,
   props: ReturnType<typeof buildRequiredPropsAndArrangement>['props'],
   scenarios: TestScenarioModel[],
-  scenario: (title: string, extra: Partial<TestScenarioModel>) => TestScenarioModel
+  scenario: (title: string, extra: ScenarioExtra) => TestScenarioModel
 ): void {
   const locals = [dependency.assignedVar, ...(dependency.destructuredProps ?? [])].filter(Boolean) as string[];
   const fx = dependency.dataFixture;
@@ -157,12 +164,14 @@ function addDependentScenarios(
 
     scenarios.push(
       scenario(`does not enable ${dependent.hookName} while ${dependency.hookName} is loading`, {
+        evidence: [evidenceAt(view, 'dependent-query', dependent), evidenceAt(view, 'query-hook', dependency)],
         mockOverrides: [{ exportName: dependency.hookName, behavior: 'return', valueExpression: queryReturn('', 'loading') }],
         assertions: [
           { kind: 'last-called-with', target: dependent.hookName, expectedArgs: ['expect.objectContaining({ enabled: false })'] },
         ],
       }),
       scenario(`enables ${dependent.hookName} once ${dependency.hookName} has data`, {
+        evidence: [evidenceAt(view, 'dependent-query', dependent), evidenceAt(view, 'query-hook-data', dependency, fixtureConfidence(fx))],
         mockOverrides: [{ exportName: dependency.hookName, behavior: 'return', valueExpression: queryReturn(fixtureCode(fx.value)) }],
         assertions: [
           { kind: 'last-called-with', target: dependent.hookName, expectedArgs: ['expect.objectContaining({ enabled: true })'] },
@@ -206,7 +215,7 @@ function addUnitNavigationScenario(
   props: ReturnType<typeof buildRequiredPropsAndArrangement>['props'],
   scenarios: TestScenarioModel[],
   skipped: SkippedScenarioModel[],
-  scenario: (title: string, extra: Partial<TestScenarioModel>) => TestScenarioModel
+  scenario: (title: string, extra: ScenarioExtra) => TestScenarioModel
 ): void {
   const title = navigationTitle(nav);
   const skip = (reason: string): void => {
@@ -239,6 +248,7 @@ function addUnitNavigationScenario(
 
   scenarios.push(
     scenario(title, {
+      evidence: [evidenceAt(view, 'navigation', nav, after ? fixtureConfidence(after.data) : 'high')],
       arrangement: [{ statement: 'const mockNavigate = vi.fn();' }],
       mockOverrides: overrides,
       actions,

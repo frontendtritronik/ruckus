@@ -8,6 +8,8 @@ import {
 } from '../../model/component-model.js';
 import { resolveComponentImportPath } from '../../renderer/import-path.js';
 import { renderVitestFile } from '../../renderer/vitest-renderer.js';
+import { applyConfidencePolicy, scenarioConfidence } from '../../scenarios/evidence.js';
+import { formatRunReport, runGeneratedTest } from './run-generated-test.js';
 import { planBasicScenarios } from '../../scenarios/basic-scenarios.js';
 import { planIntermediateScenarios } from '../../scenarios/intermediate-scenarios.js';
 import { planAdvancedScenarios } from '../../scenarios/advanced-scenarios.js';
@@ -30,6 +32,8 @@ export interface CreateTestOptions {
   force?: boolean;
   /** ruckus.json holding `testProviders` (Advanced mode). Defaults to ./ruckus.json. */
   configPath?: string;
+  /** Run the written test file with the project's Vitest (the CLI does unless --no-run). */
+  run?: boolean;
 }
 
 export interface CreateTestResult {
@@ -44,11 +48,11 @@ export function parseCreateTestArgs(args: string[]): CreateTestOptions | { error
   if (!componentPath || componentPath.startsWith('--')) {
     return {
       error:
-        'Component path is required.\nUsage: fe-toolkit create test <component-path> [--mode <basic|intermediate|advanced>] [--type <unit|integration>] [--output <path>] [--dry-run] [--force]',
+        'Component path is required.\nUsage: fe-toolkit create test <component-path> [--mode <basic|intermediate|advanced>] [--type <unit|integration>] [--output <path>] [--dry-run] [--force] [--no-run]',
     };
   }
 
-  const options: CreateTestOptions = { componentPath };
+  const options: CreateTestOptions = { componentPath, run: true };
 
   for (let i = 1; i < args.length; i++) {
     const arg = args[i]!;
@@ -89,12 +93,31 @@ export function parseCreateTestArgs(args: string[]): CreateTestOptions | { error
       case '--force':
         options.force = true;
         break;
+      case '--no-run':
+        options.run = false;
+        break;
       default:
         return { error: `Unknown option "${arg}" for "create test".` };
     }
   }
 
   return options;
+}
+
+/**
+ * The CLI flow: generate, print the result, then run the written file with the project's
+ * Vitest and print how it went. Exit code: 0 created (and passing, or not run), 1 not
+ * generated, 2 created but its tests fail.
+ */
+export function runCreateTestAndValidate(options: CreateTestOptions, log: (text: string) => void = console.log): number {
+  const result = runCreateTest(options);
+  log(result.output);
+  if (result.exitCode !== 0 || options.dryRun || options.run === false || !result.outputPath) return result.exitCode;
+
+  log(`\nRunning the generated test with the project's Vitest...`);
+  const report = formatRunReport(runGeneratedTest(result.outputPath));
+  log(report.lines.join('\n'));
+  return report.exitCode;
 }
 
 export function runCreateTest(options: CreateTestOptions): CreateTestResult {
@@ -127,8 +150,8 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
   // Providers declared by the developer: only Advanced mode plans providers
   let testProviders: TestProviderDefinition[] = [];
   let fixtures: DeclaredFixtures = {};
+  const configPath = options.configPath ?? path.join(process.cwd(), 'ruckus.json');
   if (mode === 'advanced') {
-    const configPath = options.configPath ?? path.join(process.cwd(), 'ruckus.json');
     const loaded = loadTestProviders(configPath);
     if (loaded.diagnostics.length > 0) {
       return {
@@ -140,6 +163,9 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
       };
     }
     testProviders = loaded.providers;
+  }
+  // Fixtures feed Advanced data scenarios and the mocks of page hooks (Intermediate too)
+  if (mode !== 'basic') {
     const declared = loadDeclaredFixtures(configPath);
     if (declared.diagnostics.length > 0) {
       return {
@@ -157,7 +183,7 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
     mode === 'advanced'
       ? analyzeAdvancedComponent(parsed.sourceFile, { testProviders, fixtures })
       : mode === 'intermediate'
-        ? analyzeIntermediateComponent(parsed.sourceFile)
+        ? analyzeIntermediateComponent(parsed.sourceFile, { fixtures })
         : analyzeBasicComponent(parsed.sourceFile);
 
   const outputPath = resolveOutputTestPath(parsed.resolvedPath, options.output, type);
@@ -173,6 +199,19 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
         : planBasicScenarios(componentModel, importPath);
 
   const modeLabel = `${mode.charAt(0).toUpperCase()}${mode.slice(1)}`;
+
+  // Confidence policy: scenarios without evidence, or with low confidence, become drafts
+  if (plan.testFileModel) {
+    plan.testFileModel = applyConfidencePolicy(plan.testFileModel);
+    if (plan.testFileModel.scenarios.length === 0) {
+      plan.diagnostics.push({
+        code: 'NO_CONFIDENT_SCENARIO',
+        severity: 'error',
+        message: `Every scenario is a draft: ${(plan.testFileModel.skipped ?? []).map((s) => `${s.title} (${s.reason})`).join('; ')}`,
+      });
+      plan.testFileModel = null;
+    }
+  }
 
   if (!plan.testFileModel) {
     const reasons = plan.diagnostics
@@ -216,7 +255,7 @@ export function runCreateTest(options: CreateTestOptions): CreateTestResult {
   }
 
   const scenarioSummary = plan.testFileModel.scenarios
-    .map((s) => `✓ ${s.title}`)
+    .map((s) => `✓ ${s.title}${scenarioConfidence(s.evidence) === 'medium' ? ' (medium confidence: relies on a generated mock value)' : ''}`)
     .join('\n');
 
   const lines = [

@@ -1,4 +1,6 @@
 import type { ComponentModel, HookBindingModel } from '../model/component-model.js';
+import { evidenceAt, visibilityConfidence } from './evidence.js';
+import { MODEL_VERSION } from '../model/component-model.js';
 import type { Diagnostic } from '../model/diagnostic.js';
 import type {
   ImportModel,
@@ -12,14 +14,18 @@ import type {
 import {
   addAsyncFlowScenarios,
   addIntermediateCoreScenarios,
+  uniqueSkips,
   buildRequiredPropsAndArrangement,
+  formHostWrapper,
 } from './intermediate-scenarios.js';
-import { buildSubmitActions } from './shared.js';
+import { browserApiStubs } from './browser-stubs.js';
+import { buildSubmitActions, providerBoundRefusals } from './shared.js';
 import { rebaseModuleSpecifier, resolveComponentImportPath } from '../renderer/import-path.js';
 import { unitDefaultFor } from '../config/test-providers.js';
 import { dropCoveredSkips, isVisible, pickVisibleHeading, unitHookEnv, withRenderEnv } from './visibility.js';
 import { addUnitDataScenarios } from './unit-data-scenarios.js';
 import { fixtureCode } from '../analyzer/core/fixture-value.js';
+import { addPageHookClickScenarios, pageHookDefault, pageHookEnv, pageHookRefusals } from './page-hook-scenarios.js';
 
 export interface AdvancedScenarioPlanResult {
   testFileModel: TestFileModel | null;
@@ -42,8 +48,15 @@ export function planAdvancedScenarios(
   if (component.diagnostics.some((d) => d.severity === 'error')) {
     return { testFileModel: null, diagnostics: component.diagnostics };
   }
+  const pageHooks = component.pageHooks ?? [];
+  const refusals = [...providerBoundRefusals(component, 'unit'), ...pageHookRefusals(pageHooks)];
+  if (refusals.length > 0) {
+    return { testFileModel: null, diagnostics: [...component.diagnostics, ...refusals] };
+  }
 
-  const hookBindings = component.hookBindings ?? [];
+  // A hook mocked as a page hook is not also mocked by its server-state kind
+  const pageNames = new Set(pageHooks.map((b) => b.hookName));
+  const hookBindings = (component.hookBindings ?? []).filter((b) => !pageNames.has(b.hookName));
   const hookNames = new Set(hookBindings.map((b) => b.hookName));
 
   // 1. Mocks -----------------------------------------------------------------
@@ -81,6 +94,11 @@ export function planAdvancedScenarios(
     });
   }
 
+  // Page hooks (view-model hooks of no modeled kind): whatever they call stays out of the test
+  for (const binding of pageHooks) {
+    addMock(binding.source, { name: binding.hookName, kind: 'hook', defaultReturnExpression: pageHookDefault(binding) });
+  }
+
   // Hooks of rendered child components run inside this test too: mock them with the same
   // defaults (never overridden, so they are neither imported nor re-applied per test).
   // A module the component already mocks is extended rather than mocked twice.
@@ -115,7 +133,9 @@ export function planAdvancedScenarios(
       defaultReturnExpression:
         child.kind === 'custom'
           ? (unitDefaultFor(child.customProvider!, child.exportName) ?? '{}')
-          : buildDefaultHookReturn(child),
+          : child.kind === 'page'
+            ? pageHookDefault(child)
+            : buildDefaultHookReturn(child),
     });
   }
 
@@ -141,7 +161,7 @@ export function planAdvancedScenarios(
       ? { from: componentImportPath, defaultImport: component.name }
       : { from: componentImportPath, named: [component.name] },
   ];
-  const setup: SetupModel[] = [];
+  const setup: SetupModel[] = [...browserApiStubs(component, 'project')];
 
   const testImported = new Set<string>(); // `${modulePath}\0${name}` the test imports
   for (const [modulePath, namedExports] of mocksByModule.entries()) {
@@ -164,7 +184,19 @@ export function planAdvancedScenarios(
         ? rebaseModuleSpecifier(modulePath, component.sourcePath, testFilePath)
         : modulePath;
     }
-    moduleMocks.push({ modulePath: fromTest, namedExports, partial: keepsOtherExports || undefined });
+    // An app's i18n setup module (`i18n.use(initReactI18next)`) imports other exports of
+    // react-i18next as a side effect, so its mock keeps the real module too
+    // A module only children use is also reached through barrels and other files
+    // (`export { ThemeProvider } from './themeProvider'`), so its other exports stay real
+    // A package mocked only for hooks with no built-in rules (e.g. Refine's useLogout) keeps
+    // its components and helpers real
+    const pagePackage =
+      !modulePath.startsWith('.') &&
+      !component.dependencies.some((d) => d.source === modulePath && d.local) &&
+      [...pageHooks, ...(component.descendantHooks ?? [])].some((b) => b.kind === 'page' && b.source === modulePath);
+    const keepsReal =
+      keepsOtherExports || modulePath === 'react-i18next' || absoluteKeys.has(modulePath) || pagePackage;
+    moduleMocks.push({ modulePath: fromTest, namedExports, partial: keepsReal || undefined });
     const named = namedExports
       .filter((e) => !childOnly.has(`${modulePath}\0${e.name}`))
       .map((e) => e.name);
@@ -190,43 +222,57 @@ export function planAdvancedScenarios(
   // Form context (react-hook-form) is local UI state, not an external dependency: the
   // component is rendered inside a real <FormProvider> instead of mocking the hooks.
   const wrappers: TestWrapperModel[] = [];
+  const formHost = formHostWrapper(component.props);
   if (
+    formHost ||
     [...(component.providerRequirements ?? []), ...(component.descendantProviderRequirements ?? [])].some(
       (p) => p.kind === 'form'
     )
   ) {
-    wrappers.push({ kind: 'form-provider' });
+    wrappers.push(formHost ?? { kind: 'form-provider' });
     imports.push({ from: 'react-hook-form', named: ['FormProvider', 'useForm'] });
+  }
+
+  // Router components (`<Routes>`, `<Link>`, `<Navigate>`, `<Outlet>`) need a router even when
+  // the router hooks are mocked; a component that renders its own router does not.
+  const routerDep = component.dependencies.find((d) => REACT_ROUTER_PACKAGES.has(d.source));
+  const routerParts = (routerDep?.specifiers ?? []).filter((s) => /^[A-Z]/.test(s));
+  if (routerDep && routerParts.length > 0 && !routerParts.some((s) => OWN_ROUTER.test(s))) {
+    wrappers.push({ kind: 'memory-router', initialEntries: ['/'] });
+    imports.push({ from: routerDep.source, named: ['MemoryRouter'] });
   }
 
   // 2. Scenarios ---------------------------------------------------------------
   // What is on screen follows from the mocked defaults: `if (isLoading) return …` guards
   // and `{error && …}` branches are evaluated against them.
-  const view = withRenderEnv(
-    component,
-    unitHookEnv(hookBindings, (b) =>
+  const view = withRenderEnv(component, {
+    ...unitHookEnv(hookBindings, (b) =>
       b.kind === 'custom'
         ? b.customProvider
           ? (unitDefaultFor(b.customProvider, b.hookName) ?? '{}')
           : undefined
         : buildDefaultHookReturn(b)
-    )
-  );
+    ),
+    ...pageHookEnv(pageHooks),
+  });
   const scenarios: TestScenarioModel[] = [];
   const skipped: SkippedScenarioModel[] = [];
   addBaselineHeadingScenario(view, scenarios, skipped);
-  addIntermediateCoreScenarios(view, scenarios);
+  addIntermediateCoreScenarios(view, scenarios, skipped);
   addMutationScenarios(view, hookBindings, scenarios);
   addQueryScenarios(component, hookBindings, scenarios);
   addUnitDataScenarios(view, hookBindings, scenarios, skipped);
+  addPageHookClickScenarios(view, pageHooks, scenarios, skipped);
   if (mockedServiceFlows.length > 0) {
-    addAsyncFlowScenarios({ ...component, asyncFlows: mockedServiceFlows }, moduleMocks, scenarios);
+    addAsyncFlowScenarios({ ...component, asyncFlows: mockedServiceFlows }, moduleMocks, scenarios, skipped);
   }
 
+  const unitSkips = uniqueSkips(dropCoveredSkips(skipped, scenarios), scenarios);
   if (scenarios.length === 0) {
     const base = buildRequiredPropsAndArrangement(component.props);
     scenarios.push({
       title: `renders ${component.name} without crashing`,
+      evidence: [evidenceAt(component, 'component-render', component)],
       props: base.props,
       arrangement: base.arrangement,
       actions: [],
@@ -236,6 +282,7 @@ export function planAdvancedScenarios(
 
   return {
     testFileModel: {
+      modelVersion: MODEL_VERSION,
       componentName: component.name,
       componentImportPath,
       testType: 'unit',
@@ -245,10 +292,30 @@ export function planAdvancedScenarios(
       diagnostics,
       moduleMocks,
       wrappers: wrappers.length > 0 ? wrappers : undefined,
-      skipped: dropCoveredSkips(skipped, scenarios).length > 0 ? dropCoveredSkips(skipped, scenarios) : undefined,
+      skipped: unitSkips.length > 0 ? unitSkips : undefined,
     },
     diagnostics,
   };
+}
+
+/**
+ * Router hooks at rest, at "/": `useNavigate` → a function, `useLocation` → a location,
+ * `useParams` → no params, `useSearchParams` → empty params.
+ */
+function routerHookDefault(hook: string): string {
+  switch (hook) {
+    case 'useLocation':
+      return "{ pathname: '/', search: '', hash: '', state: null, key: 'default' }";
+    case 'useParams':
+      return '{}';
+    case 'useSearchParams':
+      return '[new URLSearchParams(), vi.fn()]';
+    case 'useMatch':
+    case 'useRouteError':
+      return 'null';
+    default:
+      return 'vi.fn()';
+  }
 }
 
 /** Translations return their keys; `i18n` covers language switchers. */
@@ -262,7 +329,7 @@ const QUERY_DEFAULT =
 function buildDefaultHookReturn(binding: HookBindingModel): string {
   switch (binding.kind) {
     case 'router':
-      return 'vi.fn()';
+      return routerHookDefault(binding.importedName ?? binding.hookName);
     case 'mutation':
       return MUTATION_DEFAULT;
     case 'query':
@@ -306,8 +373,10 @@ function addBaselineHeadingScenario(
     return;
   }
 
+  const heading = component.elements.find((el) => el.role === 'heading' && el.textContent === text);
   scenarios.push({
     title: `renders ${text} heading`,
+    evidence: [evidenceAt(component, 'heading', heading, visibilityConfidence(component, heading?.visibleWhen))],
     props: base.props,
     arrangement: base.arrangement,
     actions: [],
@@ -329,6 +398,7 @@ function addMutationScenarios(
   if (mutationHook.loadingText) {
     scenarios.push({
       title: `shows loading state while ${mutationHook.hookName} is pending`,
+      evidence: [evidenceAt(component, 'mutation-hook-loading', mutationHook)],
       props: base.props,
       arrangement: base.arrangement,
       mockOverrides: [
@@ -346,6 +416,7 @@ function addMutationScenarios(
   if (mutationHook.errorText) {
     scenarios.push({
       title: `displays error message when ${mutationHook.hookName} fails`,
+      evidence: [evidenceAt(component, 'mutation-hook-error', mutationHook)],
       props: base.props,
       arrangement: base.arrangement,
       mockOverrides: [
@@ -368,6 +439,10 @@ function addMutationScenarios(
   if (actions) {
     scenarios.push({
       title: `submits form and invokes ${mutationHook.hookName}`,
+      evidence: [
+        evidenceAt(component, 'mutation-hook', mutationHook),
+        evidenceAt(component, 'form-submit', component.interactions.find((i) => i.event === 'onSubmit')),
+      ],
       props: base.props,
       arrangement: [...base.arrangement, { statement: 'const mockMutate = vi.fn();' }],
       mockOverrides: [
@@ -396,6 +471,7 @@ function addQueryScenarios(
   if (queryHook.loadingText) {
     scenarios.push({
       title: `renders loading state for ${queryHook.hookName}`,
+      evidence: [evidenceAt(component, 'query-hook-loading', queryHook)],
       props: base.props,
       arrangement: base.arrangement,
       mockOverrides: [
@@ -414,6 +490,7 @@ function addQueryScenarios(
   if (queryHook.errorText) {
     scenarios.push({
       title: `renders error state for ${queryHook.hookName}`,
+      evidence: [evidenceAt(component, 'query-hook-error', queryHook)],
       props: base.props,
       arrangement: base.arrangement,
       mockOverrides: [
@@ -432,6 +509,10 @@ function addQueryScenarios(
     if (queryHook.retryText) {
       scenarios.push({
         title: `calls refetch when "${queryHook.retryText}" is clicked after ${queryHook.hookName} fails`,
+        evidence: [
+          evidenceAt(component, 'query-hook-error', queryHook),
+          evidenceAt(component, 'retry-button', component.elements.find((el) => el.role === 'button' && el.textContent === queryHook.retryText)),
+        ],
         props: base.props,
         arrangement: [...base.arrangement, { statement: 'const mockRefetch = vi.fn();' }],
         mockOverrides: [
@@ -448,3 +529,7 @@ function addQueryScenarios(
     }
   }
 }
+
+const REACT_ROUTER_PACKAGES = new Set(['react-router', 'react-router-dom']);
+/** The component renders a router itself (an app root), so the test must not add one. */
+const OWN_ROUTER = /^(?:BrowserRouter|HashRouter|MemoryRouter|RouterProvider|Router|StaticRouter)$/;

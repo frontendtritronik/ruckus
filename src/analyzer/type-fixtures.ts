@@ -3,6 +3,7 @@ import ts from 'typescript';
 import type { DataConstraint, FixtureModel } from '../model/component-model.js';
 import { FixtureExpr, satisfiesConstraints } from './core/fixture-value.js';
 import { loadCompilerOptions } from './module-resolver.js';
+import { FLAG_NAME } from './core/fixture-value.js';
 
 /**
  * Data fixtures built from TypeScript types (Advanced success, empty and navigation
@@ -75,6 +76,105 @@ export class TypeFixtures {
     if (!signature) return { unavailable: `"${exportName}" is not a function.` };
     const resolved = checker.getAwaitedType(signature.getReturnType()) ?? signature.getReturnType();
     return this.fromType(checker, resolved, `what ${exportName} resolves to`, constraints);
+  }
+
+  /**
+   * What a project hook returns, as the default of its unit-test mock: only the fields the
+   * component reads, in a resting state (flags `false`, functions `vi.fn()`). Objects from
+   * packages (a react-hook-form `UseFormReturn`, a DOM element) are refused: a sample object
+   * cannot stand in for them.
+   */
+  hookResult(
+    call: { file: string; start: number; end: number },
+    exportName: string,
+    usage: HookResultUsage
+  ): FixtureModel {
+    const checker = this.checker();
+    const sf = this.sourceFile(call.file);
+    if (!checker || !sf) return { unavailable: this.failed ?? `${path.basename(call.file)} is not part of the program.` };
+    // The call in the component: generics are instantiated (`useDebounce(search)` → string)
+    // and barrel re-exports (`@/hooks`) are resolved by the checker.
+    const site = findCallAt(sf, call.start, call.end);
+    const signature = site ? checker.getResolvedSignature(site) : undefined;
+    if (!signature) return { unavailable: `the call to "${exportName}" could not be resolved.` };
+    const type = signature.getReturnType();
+    // An unresolved import (package not installed, broken path) types as `error`, not as any
+    if ((type as { intrinsicName?: string }).intrinsicName === 'error') {
+      return { unavailable: `the type of what ${exportName} returns could not be resolved (is its module installed?).` };
+    }
+    const label = `what ${exportName} returns`;
+    const builder = new ValueBuilder(checker, { resting: true });
+    const untyped = Boolean(type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+
+    if (usage.whole) {
+      if (untyped && usage.wholeUse === 'call') return { value: new FixtureExpr('vi.fn()'), source: 'type' };
+      if (untyped && usage.wholeUse === 'value') return { value: null, source: 'type' };
+      if (untyped) return { unavailable: `the type of ${label} resolves to \`${checker.typeToString(type)}\`, and the component reads into the whole result.` };
+      const built = builder.build(type, usage.name ?? '', 0, []);
+      if ('fail' in built) return { unavailable: `in the type of ${label}, ${built.fail}` };
+      return { value: 'omit' in built ? undefined : built.value, source: 'type' };
+    }
+
+    const result: Record<string, unknown> = {};
+    for (const { field, use } of usage.fields) {
+      const prop = untyped ? undefined : checker.getPropertyOfType(type, field);
+      if (!untyped && !prop) return { unavailable: `"${field}" is not part of ${label}.` };
+      const propType = prop ? checker.getTypeOfSymbol(prop) : undefined;
+      if (!propType || propType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
+        // No type to go on: only what the component's own use makes safe
+        if (use === 'call') result[field] = new FixtureExpr('vi.fn()');
+        else if (use === 'value') result[field] = FLAG_NAME.test(field) ? false : null;
+        else return { unavailable: `the type of "${field}" in ${label} is unknown, and the component reads its properties.` };
+        continue;
+      }
+      const built = builder.build(propType, field, 1, []);
+      if ('fail' in built) return { unavailable: `"${field}" in ${label}: ${built.fail}` };
+      if (!('omit' in built)) result[field] = built.value;
+    }
+    return { value: result, source: 'type' };
+  }
+
+  /**
+   * A sample for one prop of a component, from the type of its props parameter
+   * (`role: Role | null` → a Role object). Used for props the syntactic analysis cannot model.
+   */
+  propSample(param: { file: string; start: number; end: number }, propName: string): FixtureModel {
+    const checker = this.checker();
+    const sf = this.sourceFile(param.file);
+    if (!checker || !sf) return { unavailable: this.failed ?? `${path.basename(param.file)} is not part of the program.` };
+    const node = findNodeAt(sf, param.start, param.end);
+    if (!node) return { unavailable: 'the props parameter could not be found.' };
+    const propsType = checker.getTypeAtLocation(node);
+    const prop = checker.getPropertyOfType(propsType, propName);
+    if (!prop) return { unavailable: `"${propName}" is not part of the props type.` };
+    const type = checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(prop, node));
+    if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return { unavailable: `"${propName}" has no type.` };
+    const built = new ValueBuilder(checker).build(type, propName, 1, []);
+    if ('fail' in built) return { unavailable: built.fail };
+    return 'omit' in built ? { unavailable: `"${propName}" has no value to build.` } : { value: built.value, source: 'type' };
+  }
+
+  /**
+   * The primitive a prop's type reduces to, when the sample builder cannot use the type itself:
+   * a generic path type (`FieldPath<TFieldValues>`) or a template literal is still a string.
+   */
+  propPrimitive(param: { file: string; start: number; end: number }, propName: string): 'string' | 'number' | 'boolean' | undefined {
+    const checker = this.checker();
+    const sf = this.sourceFile(param.file);
+    const node = sf && findNodeAt(sf, param.start, param.end);
+    if (!checker || !node) return undefined;
+    const prop = checker.getPropertyOfType(checker.getTypeAtLocation(node), propName);
+    if (!prop) return undefined;
+    const type = checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(prop, node));
+    const base = checker.getBaseConstraintOfType(type) ?? type;
+    const parts = base.isUnion() ? base.types : [base];
+    if (parts.length === 0 || parts.some((t) => t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never))) return undefined;
+    // Plain `string`/`number`/`boolean` only: any sample fits. A template literal
+    // (`item-${string}`) or a literal union needs a value of its own shape.
+    if (parts.every((t) => t.flags & ts.TypeFlags.String)) return 'string';
+    if (parts.every((t) => t.flags & ts.TypeFlags.Number)) return 'number';
+    if (parts.every((t) => t.flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral))) return 'boolean';
+    return undefined;
   }
 
   /** The `data` a custom query/mutation hook returns, from its useQuery/useMutation options. */
@@ -205,23 +305,49 @@ export function sampleString(field: string): string {
 
 type Built = { value: unknown } | { fail: string } | { omit: true };
 
+/** How the component uses a hook's result: which fields, and whether it calls or reads into them. */
+export interface HookResultUsage {
+  /** The result is used as a whole (rendered, called, spread or passed on). */
+  whole?: boolean;
+  /** How a whole result is used: rendered/compared (`value`), called, or read into/spread (`member`). */
+  wholeUse?: 'call' | 'member' | 'value';
+  /** The variable a whole result is assigned to (`debounced`), for naming sample strings. */
+  name?: string;
+  fields: Array<{ field: string; use: 'call' | 'member' | 'value' }>;
+}
+
+interface BuildOptions {
+  /** Mock defaults: booleans `false` (nothing loading, open or done), package objects refused. */
+  resting?: boolean;
+}
+
+/** Untyped fields named like flags rest at `false` (`isOpen`, `loading`). */
+
+const PACKAGE_FILE = /[\\/]node_modules[\\/]/;
+/** TypeScript's own lib (`Record`, `Partial`, `Array`): plain shapes, buildable like project types. */
+const TS_LIB_FILE = /[\\/]node_modules[\\/]typescript[\\/]lib[\\/]/;
+
 class ValueBuilder {
   private readonly path: ts.Type[] = [];
 
-  constructor(private readonly checker: ts.TypeChecker) {}
+  constructor(
+    private readonly checker: ts.TypeChecker,
+    private readonly options: BuildOptions = {}
+  ) {}
 
   build(type: ts.Type, field: string, depth: number, constraints: DataConstraint[], optional = false): Built {
     const here = constraints.filter((c) => c.path.length === 0);
     const f = type.flags;
 
     if (f & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return { value: null }; // any value is type-correct
+    if (this.options.resting && type.aliasSymbol?.getName() === 'ReactNode') return { value: null };
     if (f & ts.TypeFlags.StringLiteral) return { value: (type as ts.StringLiteralType).value };
     if (f & ts.TypeFlags.NumberLiteral) return { value: (type as ts.NumberLiteralType).value };
     if (f & ts.TypeFlags.BooleanLiteral) return { value: (type as unknown as { intrinsicName: string }).intrinsicName === 'true' };
     if (f & ts.TypeFlags.Boolean) {
       const forced = here.find((c) => typeof c.equals === 'boolean' || c.truthy !== undefined);
       if (forced) return { value: typeof forced.equals === 'boolean' ? forced.equals : forced.truthy };
-      return { value: true };
+      return { value: !this.options.resting };
     }
     if (f & ts.TypeFlags.EnumLiteral && type.isUnion()) return this.build(type.types[0]!, field, depth, constraints);
     if (f & ts.TypeFlags.String) {
@@ -255,7 +381,7 @@ class ValueBuilder {
     // `boolean` inside a union is `true | false`
     if (members.length > 0 && members.every((t) => t.flags & ts.TypeFlags.BooleanLiteral)) {
       const forced = here.find((c) => typeof c.equals === 'boolean' || c.truthy !== undefined);
-      return { value: forced ? (typeof forced.equals === 'boolean' ? forced.equals : forced.truthy) : true };
+      return { value: forced ? (typeof forced.equals === 'boolean' ? forced.equals : forced.truthy) : !this.options.resting };
     }
     if (here.some((c) => c.truthy === false)) {
       const empty = type.types.find(isEmpty);
@@ -337,6 +463,17 @@ class ValueBuilder {
 
     const props = checker.getPropertiesOfType(type);
     if (props.length === 0 && type.getCallSignatures().length > 0) return { value: new FixtureExpr('vi.fn()') };
+    if (this.options.resting) {
+      const typeName = (type.aliasSymbol ?? type.getSymbol())?.getName() ?? '';
+      // React values a mock can stand in for: render nothing, hold no element
+      if (/^(Element|ReactElement|ReactNode|ReactPortal|JSXElementConstructor)$/.test(typeName)) return { value: null };
+      if (/^(RefObject|MutableRefObject)$/.test(typeName)) return { value: { current: null } };
+    }
+    // A package object with behavior (a form, a mutation, a DOM node) cannot be faked by a
+    // sample: its methods would be vi.fn() returning undefined. Data-only shapes are fine.
+    if (this.options.resting && type.getCallSignatures().length === 0 && fromPackage(type) && hasMethods(checker, type)) {
+      return { fail: `\`${shortTypeName(checker, type)}\` is an object from a package, which a sample value cannot stand in for.` };
+    }
     if (recursive) {
       if (optional) return { omit: true };
       return { fail: `\`${checker.typeToString(type)}\` refers to itself.` };
@@ -366,4 +503,57 @@ class ValueBuilder {
     this.path.pop();
     return { value: result };
   }
+}
+
+/** Declared only in node_modules (a library type such as react-hook-form's UseFormReturn). */
+function fromPackage(type: ts.Type): boolean {
+  const symbol = type.aliasSymbol ?? type.getSymbol();
+  const decls = symbol?.getDeclarations() ?? [];
+  if (decls.length > 0) {
+    return decls.every((d) => {
+      const file = d.getSourceFile().fileName;
+      return PACKAGE_FILE.test(file) && !TS_LIB_FILE.test(file);
+    });
+  }
+  if (type.isIntersection()) return type.types.length > 0 && type.types.every(fromPackage);
+  return false;
+}
+
+/** `UseFormReturn<…>` rather than the full expansion of a library type. */
+function shortTypeName(checker: ts.TypeChecker, type: ts.Type): string {
+  const name = type.aliasSymbol?.getName() ?? type.getSymbol()?.getName();
+  if (name && !name.startsWith('__')) return type.aliasTypeArguments?.length ? `${name}<…>` : name;
+  const text = checker.typeToString(type);
+  return text.length > 60 ? `${text.slice(0, 57)}…` : text;
+}
+
+function findCallAt(sf: ts.SourceFile, start: number, end: number): ts.CallExpression | undefined {
+  let call: ts.CallExpression | undefined;
+  const visit = (node: ts.Node): void => {
+    if (call || node.end < start || node.pos > end) return;
+    if (ts.isCallExpression(node) && node.getStart(sf) === start && node.end === end) call = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return call;
+}
+
+function hasMethods(checker: ts.TypeChecker, type: ts.Type): boolean {
+  return checker.getPropertiesOfType(type).some((prop) => {
+    if (prop.flags & ts.SymbolFlags.Method) return true;
+    const decl = prop.valueDeclaration ?? prop.declarations?.[0];
+    const propType = decl ? checker.getTypeOfSymbolAtLocation(prop, decl) : checker.getTypeOfSymbol(prop);
+    return checker.getNonNullableType(propType).getCallSignatures().length > 0;
+  });
+}
+
+function findNodeAt(sf: ts.SourceFile, start: number, end: number): ts.Node | undefined {
+  let found: ts.Node | undefined;
+  const visit = (node: ts.Node): void => {
+    if (found || node.end < start || node.pos > end) return;
+    if (node.getStart(sf) === start && node.end === end) found = node;
+    else ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
 }

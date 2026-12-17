@@ -89,3 +89,6 @@ export function describeConstraints(param: string, constraints: DataConstraint[]
     })
     .join(' && ');
 }
+
+/** Field names that read as flags: their resting value is `false` (nothing loading, open or done). */
+export const FLAG_NAME = /^(?:is|has|should|can|show)[A-Z]|^(?:loading|open|visible|disabled|pending|submitting|saving|sending|success|error)$/;

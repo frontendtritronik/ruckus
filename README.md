@@ -72,16 +72,41 @@ Now you can run commands like: `npm run ruckus info`
 
 
 ## Project Configuration
-You can customize the CLI behavior for your specific project by creating a \`ruckus.json\` file in the root directory of your project. If this file is missing, the CLI will safely fall back to its default values. You can also generate the config file by running `ruckus renovate init`.
-### Default Values:
+You can customize the CLI behavior for your specific project by creating a `ruckus.json` file in the root directory of your project. Ruckus reads it from the directory you run the command in. If this file is missing, the CLI will safely fall back to its default values. `ruckus renovate init` creates the file if it does not exist yet.
+
+### What `ruckus.json` can contain
+| Key | Used by | What it does |
+|---|---|---|
+| `includeTests` | `ruckus create feature` | `true` (default) adds test files to a generated feature. |
+| `rules` | `ruckus check convention` | Severity of each naming rule (see below). |
+| `renovateProvider`, `renovateRepoUrl`, `renovate` | `ruckus renovate …` | Written by `ruckus renovate init`. `renovate` is `{ "autoPr": boolean, "autoMerge": boolean, "cron": string }`. |
+| `testProviders` | `ruckus create test --mode advanced` | Providers the test generator does not know: how to render them in integration tests and what their hooks return in unit tests. See [Declaring your own providers](#declaring-your-own-providers-testproviders). |
+| `fixtures` | `ruckus create test --mode intermediate` and `--mode advanced` | Data for scenarios and values for hooks the generator cannot build safely. See [Test data](#test-data-fixtures). |
+
+A file with both test-generator sections:
 ```json
 {
-  "naming": "kebab-case",
-  "featuresDirectory": "src/features",
-  "includeTests": true
+  "includeTests": true,
+  "testProviders": [
+    {
+      "name": "refine",
+      "module": "@refinedev/core",
+      "imports": [
+        { "from": "@refinedev/core", "named": ["Refine"] },
+        { "from": "./src/test/refine-test-providers", "named": ["testDataProvider", "testAuthProvider"] }
+      ],
+      "wrap": "<Refine dataProvider={testDataProvider} authProvider={testAuthProvider}>{children}</Refine>",
+      "unitDefault": { "useLogout": "{ mutate: vi.fn(), isPending: false }" }
+    }
+  ],
+  "fixtures": {
+    "getProfile": { "id": "u1", "name": "Ada Lovelace", "email": "ada@example.com" },
+    "useTheme": { "theme": "light" }
+  }
 }
 ```
-Supported naming strategies: kebab-case, camelCase, PascalCase, snake_case.
+
+`naming` and `featuresDirectory` from earlier versions are no longer read; the feature generator uses its built-in blueprint.
 
 To configure rules' in `ruckus check convention`, add this block in \`ruckus.json\` file:
 ```json
@@ -138,11 +163,68 @@ The structure of generated features is completely data-driven. To add new files,
 Generates Vitest + React Testing Library tests (`.spec.tsx`) for a React component.
 
 ```bash
-ruckus create test <component-path> [--mode basic|intermediate|advanced] [--type unit|integration] [--output <path>] [--dry-run] [--force]
+ruckus create test <component-path> [--mode basic|intermediate|advanced] [--type unit|integration] [--output <path>] [--dry-run] [--force] [--no-run]
 ```
 
 - `--mode` defaults to `basic` and `--type` defaults to `unit`. `--type integration` is only available with `--mode advanced`.
 - Existing files are never overwritten unless you pass `--force`. Use `--dry-run` to print the test without writing it.
+- Every scenario that was detected but not generated is listed with its reason, in the command output and as a comment at the end of the test file.
+
+### Running the generated test
+After the file is written, ruckus runs it with your project's own Vitest and prints the result. Pass `--no-run` to skip this; `--dry-run` never runs anything.
+
+```text
+Created:
+C:\my-app\src\components\taskBoardPanel.spec.tsx
+
+Running the generated test with the project's Vitest...
+
+ ✓ src/components/taskBoardPanel.spec.tsx > TaskBoardPanel > renders summary.title 37ms
+ ✓ src/components/taskBoardPanel.spec.tsx > TaskBoardPanel > submits form and calls onCreateTask 283ms
+ ...
+ Test Files  1 passed (1)
+      Tests  8 passed (8)
+
+Result: ✓ 8 of 8 tests passed. Status: validated.
+```
+
+| Outcome | What the CLI prints | Exit code |
+|---|---|---|
+| All tests pass | `Status: validated.` | `0` |
+| Some tests fail | Vitest's failures, then `Status: generated, not validated.` and the command to run it again. The file is kept. | `2` |
+| Not run | The reason, e.g. Vitest is not installed, or the project's Vitest `include` does not match the file. `Status: generated, not validated.` | `0` |
+| Not generated | The refusal reasons; nothing is written or run. | `1` |
+
+- Vitest is looked up in `node_modules/vitest` from the test file's folder upwards, and runs from that project root with your `vitest.config`, so `environment`, `setupFiles` and aliases apply as they do in `npm test`.
+- Only the new file is run (`vitest run <file> --reporter=verbose`). The run stops after 5 minutes.
+- Vitest's own output is printed as is, without colors.
+
+### Evidence for each test
+Every generated test has a comment above it that says why it exists: the pattern recognized, the source lines it was read from, and a confidence level.
+
+```ts
+  // Evidence: conditional-render at note.tsx:5 (high)
+  it('renders note when provided', () => {
+```
+
+- **high**: what the test checks (a text, a label, a call) is written in the source, and the test controls every value it depends on (props, local state, mocked boundaries).
+- **medium**: the test also relies on a value the generator chose for a mock, such as a page hook's result read from its source or type, or data built from a TypeScript type. The command output marks these tests with `(medium confidence: relies on a generated mock value)`. Data you declare in `"fixtures"` counts as yours and stays high.
+- **low**: never written as a test. A scenario with low confidence, or without any source evidence, goes to the "Not generated" list as a draft for you to review. If every scenario of a file is a draft, nothing is written (`NO_CONFIDENT_SCENARIO`).
+
+Line numbers point at the component file, or at the child component file for scenarios about a child. The comment names the file only, so the generated test is the same on every machine. The planned model carries a `modelVersion` (currently 2), so tools reading it can tell versions apart.
+
+### What each mode reads
+| Mode | Reads | Does not |
+|---|---|---|
+| `basic` | The component file's syntax only. Props types must be declared in that file (local interfaces, and their local `extends`). | Follow imports, use the type checker |
+| `intermediate` | The syntax tree of the component and of files it imports by **relative path** (`./types`, `./useExpiredLink`, relative re-exports). | Use the type checker, resolve tsconfig path aliases (`@/…`) |
+| `advanced` | Everything above, plus the TypeScript type checker and tsconfig path aliases. | |
+
+In `--mode intermediate`, a bare import that `package.json` does not declare (`@/hooks/session`) is treated as a path alias. It is not opened, so:
+- A props type imported through an alias is refused with `UNSUPPORTED_PROP_TYPE`. Import it by a relative path, or use `--mode advanced`.
+- A hook imported through an alias needs its result declared in `"fixtures"` (it is then partially mocked with that value), unless the component does not use its result. Otherwise the file is refused with `HOOK_RESULT_NOT_MOCKABLE`.
+- Project files behind an alias are not checked for browser APIs (see [Browser APIs jsdom lacks](#browser-apis-jsdom-lacks)).
+- An import rendered through a member tag (`<BreadcrumbContext.Provider>`) stays real in the mock, because a `vi.fn()` has no `.Provider`.
 
 ### Providers
 Many hooks only work inside a *provider*, a component higher up the tree that supplies what the hook reads. For example, `useQuery` needs a `QueryClientProvider` and `useNavigate` needs a router. Providers only matter in `--mode advanced`:
@@ -157,9 +239,9 @@ These are handled without any configuration:
 |---|---|---|---|
 | `@tanstack/react-query` | `useQuery`, `useMutation`, custom hooks that wrap them, `useQueryClient` | Hook mocked with a default result | Real `QueryClient` (`retry: false`, new for every test). Only the API function behind `queryFn`/`mutationFn` is mocked. |
 | `@tanstack/react-router` | `useNavigate`, `useParams`, ... | Hook mocked | Real test router with memory history |
-| `react-router` / `react-router-dom` | `useNavigate`, ... | Hook mocked | Real `<MemoryRouter>` |
+| `react-router` / `react-router-dom` | `useNavigate`, `useLocation`, ... | Hook mocked at `/`: `useNavigate` → `vi.fn()`, `useLocation` → `{ pathname: '/', … }`, `useParams` → `{}`. A component that renders router components (`<Link>`, `<Routes>`, `<Navigate>`) is rendered inside a `<MemoryRouter>`. | Real `<MemoryRouter>` |
 | `zustand` | Store hooks | Hook mocked with defaults based on field names | Real store, reset with `setState(getInitialState(), true)` before each test |
-| `react-i18next` | `useTranslation` | Mocked: `t(key)` returns the key; `i18n` has `language`, `resolvedLanguage` and `changeLanguage` | Same partial mock (translation is outside the test) |
+| `react-i18next` | `useTranslation` | Partial mock: `t(key)` returns the key; `i18n` has `language`, `resolvedLanguage` and `changeLanguage`. The package's other exports stay real, because an app's i18n setup imports `initReactI18next`. | Same partial mock (translation is outside the test) |
 | `react-hook-form` | `useFormContext`, and `useController` / `useWatch` / `useFormState` / `useFieldArray` when the component doesn't call `useForm` itself | Real `<FormProvider>` around the component (hooks are not mocked) | Real `<FormProvider>` around the component |
 
 These packages need **no provider**. Their hooks run for real and produce no warning:
@@ -173,11 +255,31 @@ These packages need **no provider**. Their hooks run for real and produce no war
 - `lucide-react`
 - `react-hook-form`'s `useForm`
 
-If a component uses a hook from any other package, it runs unmocked and the generator prints a `PACKAGE_HOOK_NOT_REGISTERED` warning. If that hook needs a provider, declare it as described below.
+A hook from any other package (Refine's `useLogout`, for example) gets a `PACKAGE_HOOK_NOT_REGISTERED` warning:
+- **Unit:** it is mocked like a page hook (below), with a value built from its TypeScript return type, and the rest of the package stays real. If no safe value can be built (no types, or a field is an object with methods), it runs unmocked.
+- **Integration:** it runs for real. If it needs a provider, declare the package as described below.
+
+#### Page hooks (your own view-model hooks)
+Many pages get everything from one project hook, e.g. `const { theme, loading, goToLogin } = useExpiredLink()`. Such a hook is not a query, store or Context hook, and it often calls router or Refine hooks inside. In `--mode intermediate` and in `--mode advanced --type unit`, it is mocked:
+- **Value, `--mode advanced`:** built from the hook's TypeScript return type, at the call in the component (so generics such as `useDebounce(search)` resolve to `string`, and barrel imports like `@/hooks` work).
+  - Only the fields the component reads are built.
+  - Booleans are `false` (nothing is loading, open or done), functions are `vi.fn()`, other fields are sample values as in [Test data](#test-data-fixtures).
+  - React elements are `null`, refs are `{ current: null }`, and an unused result needs no value.
+- **Value, `--mode intermediate`:** read from the hook's own source, from its single `return { … }`. The hook file must be reached by relative path (see [What each mode reads](#what-each-mode-reads)).
+  - `const [loading, setLoading] = useState(false)` → `loading: false`: the initial state, which is what the real hook returns on first render. Setters are `vi.fn()`.
+  - Functions declared in the hook (`const goToLogin = () => …`, `useCallback`) → `vi.fn()`.
+  - A field the hook gets from another call (`const { theme } = useTheme()`) is mocked only where the component's own use makes it safe: called → `vi.fn()`, rendered → `false` for flag names (`isX`, `loading`, …) and `null` otherwise.
+  - Refused: the component reads into such a field (`theme.mode`) or into a field that starts as `null`, or the hook has more than one `return`.
+- **Re-applied before each test**, so an override in one test cannot leak into the next.
+- **Visibility:** these values decide what is on screen. With `isSuccess: false`, the heading under `!isSuccess` is asserted.
+- **Click scenarios:** a visible, enabled button whose `onClick` is a hook function gets a test, e.g. `calls goToLogin from useExpiredLink when "Log In" is clicked`. It overrides the function with a `vi.fn()`, clicks the button, and asserts one call.
+- **A hook that calls `useQuery`/`useMutation` but returns its own object** (`return { form, handleSubmit }`) is a page hook in unit tests too. Integration still mocks its request at the network boundary.
+- **Refusal:** if a field the component reads is a package object with methods (react-hook-form's `UseFormReturn`, a mutation result), a sample value would only be a set of methods returning `undefined`. The file is not generated, and you get `HOOK_RESULT_NOT_MOCKABLE` with the reason. Fix it by declaring the hook's result in `"fixtures"` under the hook name, or use `--mode advanced --type integration` (from `--mode intermediate`: `--mode advanced`).
+- In `--mode advanced` the generator also prints `LOCAL_HOOK_NOT_CLASSIFIED` for such a hook. In integration tests the hook runs for real, so if it needs a provider, declare it in `"testProviders"`.
 
 #### Child components
 Child components render inside the generated test too, so their hooks matter. In `--mode advanced`, the generator follows the project components the target renders, up to 4 levels deep and 40 files.
-- **Unit:** child hooks are mocked with the same defaults as the target's own hooks. If a child uses another hook from a module the target already mocks, that hook is added to the same `vi.mock`. The mock is partial whenever a component imports other things from that module.
+- **Unit:** child hooks are mocked with the same defaults as the target's own hooks. That includes a child's own page hooks and package hooks, when a safe value can be built from their type (otherwise they run for real). If a child uses another hook from a module the target already mocks, that hook is added to the same `vi.mock`. A module only children use is mocked partially, because barrels and other files reach its other exports (`export * from './profile'`).
 - **Integration:**
   - Child hooks run for real.
   - A child's queries and mutations are mocked at the same network boundary as the target's, and its requests stay pending.
@@ -188,12 +290,38 @@ Child components render inside the generated test too, so their hooks matter. In
 #### What counts as on screen
 A scenario only targets elements that are rendered in that test.
 - **Conditions considered:** `{cond && …}` and `cond ? … : …` branches, and early-return guards (`if (isLoading) return <Spinner />`). Everything after a guard renders only when the guard condition is false.
+- **Overlays:** content of a popover, dropdown, select, dialog, sheet, drawer, tooltip or collapsible (`PopoverContent`, `DialogContent`, …) is on screen only while it is open: with `open={isOpen}` it follows `isOpen`, with `open`, `open={true}` or `defaultOpen` it is open, otherwise it is closed.
+- **JSX in a variable** (`const emptyState = <div>…</div>`) counts only where the variable is rendered as a child (`{emptyState}`), not where it is declared or passed as a prop.
+- **Text that cannot be matched exactly is not asserted:**
+  - text mixed with a value (`({count} permissions)`, `Retrieving {title}...`);
+  - list items rendered without an element of their own (`<Fragment>{action}</Fragment>`), which merge into one text;
+  - a sample that also appears in another prop (`title` and `columns[0].title`);
+  - a branch with no text of its own (`{imageUrl && <img src={imageUrl} />}`);
+  - for a list, only a field rendered as text (`<li>{item.label}</li>`) is asserted, not one used in attributes (`key={item.value}`).
+  - Each of these is reported as a skipped scenario with its reason, e.g. `renders items from options: it is inside overlay content (a popover, dialog, menu or select) that is closed when the test renders.`
 - **Values used:**
   - Unit tests use the mocked hook values.
   - Integration tests assume queries are pending, mutations are idle, and stores hold their literal initial state.
   - Anything else is unknown and never assumed.
 - **Guard content becomes scenarios:** text returned by a guard on `isLoading`/`isPending` or `error`/`isError` is used for the loading and error scenarios.
 - **Content that needs loaded data:** it is not part of the default render. It is tested by the success scenario below, which supplies the data.
+
+#### Prop values
+Props get values that render:
+- **Props types** are read from the component file and through `extends` of local interfaces. `--mode intermediate` also follows a relative import (`import type { TableProps } from './types'`); `--mode advanced` also follows path aliases (`'@/types/table'`).
+- **Strings, numbers, unions, objects** of known shape: sample values, e.g. `{ title: "Test title" }`. `ReactNode` props take a sample string.
+- **Components** (`icon: LucideIcon`, `ComponentType`): `() => null`. **Refs**: `{ current: null }`.
+- **Arrays of a type the analysis cannot see** (`AntColumnType<T>[]`, `T[]`): `[]`, which always matches the type.
+- **react-hook-form props** (`form: UseFormReturn<…>`, `control: Control<…>`): the test renders the component through a `FormHost` that calls `useForm()` and passes the real form (or its `control`). The JSX shows `form={undefined as any}` as a placeholder.
+- **Element props** (`ReactElement`, `JSX.Element`): `<span>Test name</span>`.
+- **Other complex types** (`role: Role | null`, `DataResponse<T>`), `--mode advanced` only: a sample built from the TypeScript type. A generic type that comes down to a plain `string`, `number` or `boolean` (`name: FieldPath<TFieldValues>`) gets a sample of that kind. No value is ever made up:
+  - an **optional** prop with no buildable value is left out of the render, and a scenario that needs it (`{legend && …}`) is listed as not generated;
+  - a **required** prop with no buildable value refuses the file with `UNSUPPORTED_PROP_ADVANCED`. Give it a concrete type, make it optional, or test the component through a parent that passes a real value.
+- `--mode intermediate` refuses complex prop types.
+
+#### Browser APIs jsdom lacks
+If the component, a project file it imports, or a UI package it renders (Radix, `cmdk`, `vaul`, Floating UI, Recharts, …) uses `ResizeObserver`, the test installs an inert stub when none exists. The same applies to `IntersectionObserver` used directly. The stub never fires, so layout-driven UI keeps its initial state.
+- `--mode intermediate` follows relative imports only. If a child behind a path alias needs the stub, add it to your test setup file, or use `--mode advanced`.
 
 #### Scenarios that need data
 In `--mode advanced`, some scenarios need data: a response from the server, or a result from a hook. The generator builds this data from your TypeScript types (see [Test data](#test-data-fixtures)). If it cannot build trustworthy data, the scenario is not generated. Instead, the test file ends with a comment saying why.
@@ -237,6 +365,20 @@ A component is treated as a part when:
 - `Part` is not `Root` or `Provider`;
 - the file also uses `Ns.Root`, or the package is `@base-ui/react`, `@radix-ui/*`, `@headlessui/react` or `@ark-ui/*`.
 
+**Package components that need a provider.** Some package components only work inside a provider component above them. The generator knows these:
+
+| Package | Components | Provider they need |
+|---|---|---|
+| `@refinedev/*` | all except `Refine` (e.g. `Authenticated`, `NavigateToResource`, `CanAccess`) | `<Refine>` |
+| `formik` | all except `Formik` and `withFormik` (e.g. `Field`, `Form`, `ErrorMessage`) | `<Formik>` |
+| `react-intl` | all except `IntlProvider` and `RawIntlProvider` (e.g. `FormattedMessage`) | `<IntlProvider>` |
+
+In `--mode advanced`, if the component or one of its children renders such a component, and no file above it in the render chain renders the provider, the file is refused with `PROVIDER_NOT_DECLARED`:
+- `--type unit` always refuses it, because unit tests do not render providers.
+- `--type integration` refuses it unless a `testProviders` entry for that package has a `wrap` that renders the provider, e.g. `"wrap": "<Refine dataProvider={dataProvider}>{children}</Refine>"`.
+
+An app root that renders `<Refine>` itself (with `<Authenticated>` further down) is not refused.
+
 #### Declaring your own providers (`testProviders`)
 Any provider the generator doesn't know can be declared in the `testProviders` section of `ruckus.json`. This covers third-party SDKs, your app's own React Contexts, auth or feature-flag providers, theming, and so on. The generator then handles it the same way as a built-in provider.
 
@@ -271,6 +413,10 @@ Any provider the generator doesn't know can be declared in the `testProviders` s
 | `reset` | no | string or string[] | Statements added to `beforeEach`, to clear shared module-level state between tests. |
 | `unitDefault` | no | string, or `{ [hook]: string }` | The value the mocked hooks return in unit tests. Give one expression for all hooks, or one per hook. If omitted, the hooks return `{}` and a `TEST_PROVIDER_NO_UNIT_DEFAULT` warning is printed. |
 
+**When an entry applies**
+- Only `--mode advanced` reads `testProviders`; Basic and Intermediate ignore it.
+- An entry applies to a component (or a child it renders) that imports something from `module`. The hooks it covers are listed in `hooks`, or are every `use*` import from `module` if `hooks` is omitted.
+
 **What the generator does with an entry**
 - **`--type integration`**
   - The component is wrapped in `wrap`, and the hooks run for real.
@@ -290,6 +436,29 @@ Any provider the generator doesn't know can be declared in the `testProviders` s
 - **`--mode basic` / `intermediate`:** the section is ignored.
 - **Built-in packages:** declared entries take precedence. For example, an entry for `react-i18next` with a real `I18nextProvider` replaces the built-in i18n mock.
 
+**Example: Refine and other packages whose components need a provider**
+Components such as Refine's `<Authenticated>` throw unless `<Refine>` is rendered above them, so the generator refuses them with `PROVIDER_NOT_DECLARED` (see [Components that are refused](#components-that-are-refused)). An entry whose `wrap` renders the provider makes `--type integration` work:
+
+```json
+{
+  "testProviders": [
+    {
+      "name": "refine",
+      "module": "@refinedev/core",
+      "imports": [
+        { "from": "@refinedev/core", "named": ["Refine"] },
+        { "from": "./src/test/refine-test-providers", "named": ["testDataProvider", "testAuthProvider"] }
+      ],
+      "wrap": "<Refine dataProvider={testDataProvider} authProvider={testAuthProvider}>{children}</Refine>"
+    }
+  ]
+}
+```
+
+- The file in `imports` is yours to write: a data provider and auth provider that return fixed data, kept in a test-only file.
+- Any entry whose `wrap` renders `<Refine` is mounted for these components, whichever module it is declared for. One entry covers `@refinedev/core`, `@refinedev/react-router` and the other `@refinedev/*` packages.
+- `--type unit` still refuses these components, because unit tests do not render providers.
+
 **Example: your app's own React Context**
 Without an entry, `--type integration` refuses this kind of component with `INTEGRATION_PROVIDER_UNKNOWN`.
 
@@ -308,7 +477,7 @@ Without an entry, `--type integration` refuses this kind of component with `INTE
 ```
 
 **Validation**
-- `ruckus.json` is read from the directory where `ruckus` runs.
+- `ruckus.json` is read from the directory where `ruckus` runs. A file that is not valid JSON stops `--mode intermediate` and `--mode advanced`.
 - In `--mode advanced`, an invalid `testProviders` section stops generation and lists every problem with the code `TEST_PROVIDER_CONFIG_INVALID`. This catches:
   - unknown keys (typos)
   - a missing `module`
@@ -327,7 +496,7 @@ Without an entry, `--type integration` refuses this kind of component with `INTE
 ### Test data (`fixtures`)
 The success, empty, mutation-result, navigation and dependent-request scenarios need data. The generator gets it in this order:
 
-1. **Declared:** the `fixtures` section of `ruckus.json`, keyed by the API function or hook name.
+1. **Declared:** the `fixtures` section of `ruckus.json`, keyed by the API function or hook name. Declared values always win.
 2. **From types:** a value built from the TypeScript types.
    - For a hook: the type of its `select`, or else what its `queryFn`/`mutationFn` resolves to.
    - For an API function: what it resolves to.
@@ -367,12 +536,20 @@ Use this for realistic values, or for transformed responses:
 
 - **Keys:**
   - An API function name: the value is the server response. It is used in integration tests, and also in unit tests when the hook returns the response unchanged.
-  - A hook name: the value is the hook's `data`. It is used in unit tests.
+  - A query hook name: the value is the hook's `data`. It is used in unit tests.
+  - A page hook name: the value is what the hook returns, e.g. `"useLoginPage": { "form": { "onFinish": null }, "title": "Sign in" }`. It is used by `--mode intermediate` and `--mode advanced --type unit`. Fields the component calls that you leave out are added as `vi.fn()`, so leave functions out rather than writing them.
+  - Use the name the hook is exported under, or the name the component imports it as.
+- **When you need one:**
+  - a scenario was skipped with "Declare one in ruckus.json "fixtures" under …";
+  - `--mode intermediate` refuses a hook imported through a path alias (`@/hooks/use-theme`) with `HOOK_RESULT_NOT_MOCKABLE`. With a declared value, the hook is mocked with it and the rest of that module stays real;
+  - a page hook whose value cannot be built safely (the component reads properties of something the hook gets from another call).
 - **Values:**
   - Plain JSON.
   - The value is written into the test exactly as given, and wins over values built from types.
   - It is not checked against the types until the test runs.
-- **Validation:** an invalid section stops `--mode advanced` with `TEST_FIXTURE_CONFIG_INVALID`. Examples: the section is not an object, or a key is not a function or hook name.
+  - Tests built on a declared value keep **high** confidence in their evidence comment; tests built on a value from types are marked medium.
+- **Read by:** `--mode intermediate` and `--mode advanced`. `--mode basic` ignores it.
+- **Validation:** `--mode intermediate` and `--mode advanced` stop with `TEST_FIXTURE_CONFIG_INVALID` when `ruckus.json` is not valid JSON, the section is not an object, or a key is not a function or hook name.
 
 ## Jenkins Automation for Renovate
 

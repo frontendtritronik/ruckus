@@ -38,6 +38,15 @@ export function getAttrName(attr: ts.JsxAttribute): string | undefined {
 }
 
 /** `attr="x"` or `attr={'x'}` */
+/** 1-based line span of a node, for scenario evidence. */
+export function linesOf(node: ts.Node): { start: number; end: number } {
+  const sf = node.getSourceFile();
+  return {
+    start: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+    end: sf.getLineAndCharacterOfPosition(node.end).line + 1,
+  };
+}
+
 export function getStringAttr(attrs: ts.JsxAttributes, name: string): string | undefined {
   for (const prop of attrs.properties) {
     if (ts.isJsxAttribute(prop) && getAttrName(prop) === name && prop.initializer) {
@@ -121,10 +130,13 @@ export interface JsxBranchInfo {
 export function inspectJsxBranch(node: ts.Expression): JsxBranchInfo | null {
   const unwrapped = ts.isParenthesizedExpression(node) ? node.expression : node;
   if (ts.isJsxElement(unwrapped)) {
+    // `<p>Retrieving {title}...</p>`: the literal text alone is not what is on screen
+    const meaningful = unwrapped.children.filter((c) => !(ts.isJsxText(c) && c.getText().trim() === ''));
+    const mixed = meaningful.some((c) => ts.isJsxText(c)) && meaningful.some((c) => ts.isJsxExpression(c));
     return {
       tag: unwrapped.openingElement.tagName.getText(),
-      text: extractDirectText(unwrapped.children),
-      boundIdent: extractBoundExpression(unwrapped.children),
+      text: mixed ? undefined : extractDirectText(unwrapped.children),
+      boundIdent: mixed ? undefined : extractBoundExpression(unwrapped.children),
     };
   }
   if (ts.isJsxSelfClosingElement(unwrapped)) {
@@ -246,4 +258,30 @@ export function runtimeSpecifiers(stmt: ts.ImportDeclaration): string[] {
     }
   }
   return specifiers;
+}
+
+/** `item.x` rendered as a JSX text child (`<li>{item.label}</li>`), in source order. */
+export function collectItemDisplayFields(body: ts.ConciseBody, itemVar: string): string[] {
+  const fields: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isJsxExpression(node) &&
+      node.expression &&
+      (ts.isJsxElement(node.parent) || ts.isJsxFragment(node.parent))
+    ) {
+      let e: ts.Expression = node.expression;
+      while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+      if (
+        ts.isPropertyAccessExpression(e) &&
+        ts.isIdentifier(e.expression) &&
+        e.expression.text === itemVar &&
+        !fields.includes(e.name.text)
+      ) {
+        fields.push(e.name.text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+  return fields;
 }

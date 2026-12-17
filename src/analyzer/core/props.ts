@@ -1,6 +1,8 @@
 import ts from 'typescript';
 import type { PropKind, PropModel, PropShapeField } from '../../model/component-model.js';
-import type { ComponentFunction } from './ast-utils.js';
+import { linesOf, type ComponentFunction } from './ast-utils.js';
+import * as fs from 'node:fs';
+import { resolveWithin, type ModuleReach } from '../module-resolver.js';
 
 /** Local `interface X {}` / `type X = {}` declarations as field lists. */
 export function collectLocalTypeShapes(sourceFile: ts.SourceFile): Map<string, PropShapeField[]> {
@@ -31,18 +33,44 @@ export function membersToFields(members: ts.NodeArray<ts.TypeElement>): PropShap
 
 /**
  * Members of the props type: an inline type literal, or a reference to a local
- * interface / type-literal alias. Returns undefined when the type cannot be resolved
- * syntactically (imported types, generics, utility types).
+ * interface / type-literal alias (with the members of local `extends` bases). An imported
+ * props type is followed only as far as the mode's `reach` allows: Basic stays in the
+ * component file, Intermediate follows relative paths, Advanced also aliases. Returns
+ * undefined when the type cannot be resolved syntactically (generics, utility types).
  */
 export function resolvePropsTypeMembers(
   typeNode: ts.TypeNode,
-  sourceFile: ts.SourceFile
+  sourceFile: ts.SourceFile,
+  reach: ModuleReach,
+  depth = 0
 ): readonly ts.TypeElement[] | undefined {
   if (ts.isTypeLiteralNode(typeNode)) return typeNode.members;
   if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
     const targetName = typeNode.typeName.text;
+    // `import type { TableProps } from '@/types/table'`: look in that project file
+    const imported = depth < 3 ? importedDeclarationFile(sourceFile, targetName, reach) : undefined;
+    if (imported) {
+      return resolvePropsTypeMembers(
+        ts.factory.createTypeReferenceNode(imported.name),
+        imported.file,
+        reach,
+        depth + 1
+      );
+    }
     for (const stmt of sourceFile.statements) {
-      if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === targetName) return stmt.members;
+      if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === targetName) {
+        // `interface InputProps extends BaseProps { … }`: local bases contribute their members
+        const inherited = (stmt.heritageClauses ?? [])
+          .flatMap((clause) => clause.types)
+          .flatMap((base) =>
+            ts.isIdentifier(base.expression) && base.expression.text !== targetName
+              ? (resolvePropsTypeMembers(ts.factory.createTypeReferenceNode(base.expression.text), sourceFile, reach, depth + 1) ?? [])
+              : []
+          );
+        if (inherited.length === 0) return stmt.members;
+        const own = new Set(stmt.members.map((m) => m.name?.getText()));
+        return [...inherited.filter((m) => !own.has(m.name?.getText())), ...stmt.members];
+      }
       if (
         ts.isTypeAliasDeclaration(stmt) &&
         stmt.name.text === targetName &&
@@ -81,6 +109,11 @@ export function classifyPropShape(
   }
 
   if (ts.isFunctionTypeNode(typeNode)) return { kind: 'function' };
+
+  // A string is a valid ReactNode, so these props take a text sample like a string prop
+  if (ts.isTypeReferenceNode(typeNode) && /^(?:React\.)?ReactNode$/.test(typeNode.typeName.getText())) {
+    return { kind: 'primitive' };
+  }
 
   if (ts.isUnionTypeNode(typeNode)) {
     const literals: string[] = [];
@@ -152,13 +185,21 @@ export function classifyPropSyntax(typeNode: ts.TypeNode): PropKind {
 export function extractShapedProps(
   fnNode: ComponentFunction,
   localTypes: Map<string, PropShapeField[]>,
-  onUnsupported: (propName: string, typeText: string) => void
+  onUnsupported: (propName: string, typeText: string) => void,
+  reach: ModuleReach
 ): PropModel[] {
   const firstParam = fnNode.parameters[0];
   if (!firstParam?.type) return [];
 
-  const members = resolvePropsTypeMembers(firstParam.type, fnNode.getSourceFile()) ?? [];
+  const members = resolvePropsTypeMembers(firstParam.type, fnNode.getSourceFile(), reach) ?? [];
   const props: PropModel[] = [];
+  // Members declared in another file (imported props type) refer to that file's own types
+  const declaring = members[0]?.getSourceFile();
+  if (declaring && declaring !== fnNode.getSourceFile()) {
+    const merged = new Map(localTypes);
+    for (const [name, fields] of collectLocalTypeShapes(declaring)) if (!merged.has(name)) merged.set(name, fields);
+    localTypes = merged;
+  }
 
   for (const member of members) {
     if (!ts.isPropertySignature(member) || !ts.isIdentifier(member.name)) continue;
@@ -174,8 +215,34 @@ export function extractShapedProps(
       kind: classified.kind,
       fields: classified.fields,
       unionLiterals: classified.unionLiterals,
+      lines: linesOf(member),
     });
   }
 
   return props;
+}
+
+/** The project file and exported name behind `import { X } from './types'`, when X is imported. */
+function importedDeclarationFile(
+  sourceFile: ts.SourceFile,
+  localName: string,
+  reach: ModuleReach
+): { file: ts.SourceFile; name: string } | undefined {
+  for (const stmt of sourceFile.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const bindings = stmt.importClause?.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings)) continue;
+    const spec = bindings.elements.find((e) => e.name.text === localName);
+    if (!spec) continue;
+    const resolved = resolveWithin(reach, stmt.moduleSpecifier.text, sourceFile.fileName);
+    if (!resolved || /\.d\.ts$/.test(resolved)) return undefined;
+    try {
+      const text = fs.readFileSync(resolved, 'utf-8');
+      const file = ts.createSourceFile(resolved, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      return { file, name: spec.propertyName?.text ?? localName };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }

@@ -6,6 +6,7 @@ import type {
   DependencyModel,
   DataConstraint,
   DescendantHookModel,
+  ProviderBoundElementModel,
   FixtureModel,
   NavigationModel,
   HookBindingKind,
@@ -14,7 +15,8 @@ import type {
   ProviderRequirementModel,
 } from '../model/component-model.js';
 import type { Diagnostic } from '../model/diagnostic.js';
-import { isAssetModule, runtimeSpecifiers, type ComponentFunction } from './core/ast-utils.js';
+import { isAssetModule, linesOf, runtimeSpecifiers, type ComponentFunction } from './core/ast-utils.js';
+import { MODEL_VERSION } from '../model/component-model.js';
 import { compoundPartDiagnostic, locateExportedComponent } from './core/component-locator.js';
 import { collectLocalTypeShapes, extractShapedProps } from './core/props.js';
 import { analyzeJsxTree, analyzeStateAndAsync } from './core/rich-analysis.js';
@@ -29,10 +31,12 @@ import {
 } from './hook-module-analyzer.js';
 import { resolveLocalModule } from './module-resolver.js';
 import { analyzeNavigations } from './navigation-analysis.js';
+import { analyzePageHooks, type HookResultBuilder, type PageHookImport } from './page-hooks.js';
 import { TypeFixtures } from './type-fixtures.js';
 import { analyzeResultFlow } from './hook-module-analyzer.js';
 import { satisfiesConstraints, describeConstraints } from './core/fixture-value.js';
 import type { DeclaredFixtures } from '../config/test-fixtures.js';
+import { fixtureCode } from './core/fixture-value.js';
 
 /**
  * Advanced policy: everything Intermediate analyzes (same shared core, nothing rejected
@@ -75,6 +79,20 @@ const PROVIDER_FREE_PACKAGES = [
 const isProviderFreePackage = (source: string): boolean =>
   PROVIDER_FREE_PACKAGES.some((p) => source === p || source.startsWith(`${p}/`));
 
+/**
+ * Package components that throw or misbehave unless a provider component is rendered above
+ * them. `except` lists the provider itself and exports that work standalone.
+ */
+const PROVIDER_BOUND_PACKAGES: Array<{ source: RegExp; provider: string; except: Set<string> }> = [
+  { source: /^@refinedev\//, provider: 'Refine', except: new Set(['Refine', 'GitHubBanner']) },
+  {
+    source: /^formik$/,
+    provider: 'Formik',
+    except: new Set(['Formik', 'withFormik']),
+  },
+  { source: /^react-intl$/, provider: 'IntlProvider', except: new Set(['IntlProvider', 'RawIntlProvider']) },
+];
+
 const SERVER_STATE_PACKAGE_HOOKS = new Set([
   'useQuery',
   'useSuspenseQuery',
@@ -108,14 +126,7 @@ export function analyzeAdvancedComponent(
     diagnostics.push({
       code: 'LOCAL_HOOK_NOT_CLASSIFIED',
       severity: 'warning',
-      message: `Custom hook "${hook}" does not match a supported pattern (TanStack Query hook, Zustand store, Context); it is left unmocked. If it needs a provider, declare it in ruckus.json "testProviders".`,
-    });
-  }
-  for (const { source, hooks } of imports.unregisteredPackageHooks) {
-    diagnostics.push({
-      code: 'PACKAGE_HOOK_NOT_REGISTERED',
-      severity: 'warning',
-      message: `${hooks.map((h) => `"${h}"`).join(', ')} from "${source}" ${hooks.length > 1 ? 'are' : 'is'} not a known provider hook and ${hooks.length > 1 ? 'run' : 'runs'} unmocked without a provider. If ${hooks.length > 1 ? 'they need' : 'it needs'} one, declare "${source}" in ruckus.json "testProviders".`,
+      message: `Custom hook "${hook.localName}" is not a query, store or Context hook. Unit tests mock it with a value built from its return type; integration tests run it for real, so if it needs a provider, declare it in ruckus.json "testProviders".`,
     });
   }
 
@@ -127,6 +138,7 @@ export function analyzeAdvancedComponent(
       message: 'No exported React functional component found in file.',
     });
     return {
+      modelVersion: MODEL_VERSION,
       name: 'UnknownComponent',
       sourcePath,
       exportKind: 'named',
@@ -149,13 +161,41 @@ export function analyzeAdvancedComponent(
   const compoundPart = compoundPartDiagnostic(sourceFile, component);
   if (compoundPart) diagnostics.push(compoundPart);
 
-  const props = extractShapedProps(component.node, localTypes, (name, typeText) =>
+  const complexProps: Array<{ name: string; typeText: string }> = [];
+  const props = extractShapedProps(
+    component.node,
+    localTypes,
+    (name, typeText) => complexProps.push({ name, typeText }),
+    'project'
+  );
+  // Complex prop types (`Role | null`, imported generics) get a sample built from the type,
+  // or a plain sample when the type reduces to a string/number/boolean (`FieldPath<T>`).
+  // Otherwise there is no value to pass: an optional prop is left out of the test (and a
+  // scenario that needs it is skipped), a required one makes the component unsupported.
+  let propTypes: TypeFixtures | undefined;
+  const param = component.node.parameters[0];
+  for (const { name, typeText } of complexProps) {
+    const prop = props.find((p) => p.name === name);
+    if (!prop || HANDLED_PROP_TYPE.test(typeText)) continue;
+    const at = param ? { file: sourcePath, start: param.getStart(), end: param.end } : undefined;
+    const built = at ? (propTypes ??= new TypeFixtures(sourcePath)).propSample(at, name) : undefined;
+    if (built && !built.unavailable && built.value !== undefined) {
+      prop.sample = fixtureCode(built.value);
+      continue;
+    }
+    const primitive = at ? (propTypes ??= new TypeFixtures(sourcePath)).propPrimitive(at, name) : undefined;
+    if (primitive) {
+      prop.sample = primitive === 'string' ? JSON.stringify(`Test ${name}`) : primitive === 'number' ? '1' : 'true';
+      continue;
+    }
+    prop.noValue = built?.unavailable ?? `no value of type ${typeText} can be built.`;
+    if (!prop.required) continue;
     diagnostics.push({
       code: 'UNSUPPORTED_PROP_ADVANCED',
-      severity: 'warning',
-      message: `Prop "${name}" uses a complex type (${typeText}); falling back to default placeholder.`,
-    })
-  );
+      severity: 'error',
+      message: `Prop "${name}" is required, and no value of its type (${typeText}) can be built: ${prop.noValue} Give it a concrete type, make it optional, or test the component through a parent that passes a real value.`,
+    });
+  }
 
   const hookBindings = collectHookBindings(component.node, hookSourceMap, importMap, sourcePath);
 
@@ -173,8 +213,8 @@ export function analyzeAdvancedComponent(
   }
   // Server-state hooks are async flows too (planners handle them through their bindings)
   for (const binding of hookBindings) {
-    if (binding.kind === 'mutation') asyncFlows.push({ trigger: 'submit', sourceDependency: binding.hookName });
-    if (binding.kind === 'query') asyncFlows.push({ trigger: 'mount', sourceDependency: binding.hookName });
+    if (binding.kind === 'mutation') asyncFlows.push({ trigger: 'submit', sourceDependency: binding.hookName, lines: binding.lines });
+    if (binding.kind === 'query') asyncFlows.push({ trigger: 'mount', sourceDependency: binding.hookName, lines: binding.lines });
   }
 
   const { elements, interactions, conditions, lists } = analyzeJsxTree(
@@ -195,15 +235,58 @@ export function analyzeAdvancedComponent(
 
   const navigations = analyzeNavigations(component.node, hookBindings);
   attachFixtures(sourcePath, hookBindings, navigations, options.fixtures ?? {});
+  let pageTypes: TypeFixtures | undefined;
+  const types = () => (pageTypes ??= new TypeFixtures(sourcePath));
+  const fromType: HookResultBuilder = (hook, call, usage) =>
+    types().hookResult({ file: call.getSourceFile().fileName, start: call.getStart(), end: call.end }, hook.localName, usage);
+  const packageHooks = packageHookImports(imports.unregisteredPackageHooks, importMap);
+  const pageHooks = analyzePageHooks(
+    component.node,
+    [...imports.unclassifiedHooks, ...imports.wrappingHooks, ...packageHooks],
+    fromType,
+    options.fixtures
+  ).filter((b) => !(isPackageHook(b, packageHooks) && b.resultFixture?.unavailable));
+  // A package hook with no built-in rules: unit tests mock it when a safe value can be built
+  // from its type; otherwise (and in integration) it runs for real
+  for (const { source, hooks } of imports.unregisteredPackageHooks) {
+    const mocked = hooks.filter((h) => pageHooks.some((b) => b.hookName === h));
+    const real = hooks.filter((h) => !mocked.includes(h));
+    const list = (names: string[]) => names.map((h) => `"${h}"`).join(', ');
+    const declare = `If ${hooks.length > 1 ? 'they need' : 'it needs'} a provider, declare "${source}" in ruckus.json "testProviders".`;
+    diagnostics.push({
+      code: 'PACKAGE_HOOK_NOT_REGISTERED',
+      severity: 'warning',
+      message:
+        `${list(hooks)} from "${source}" ${hooks.length > 1 ? 'are' : 'is'} not a known provider hook. ` +
+        (mocked.length > 0 ? `Unit tests mock ${list(mocked)} with a value built from ${mocked.length > 1 ? 'their' : 'its'} return type. ` : '') +
+        (real.length > 0 ? `${list(real)} ${real.length > 1 ? 'run' : 'runs'} unmocked in unit tests (no safe value could be built). ` : '') +
+        `Integration tests run ${hooks.length > 1 ? 'them' : 'it'} for real. ${declare}`,
+    });
+  }
 
   const descendants = collectDescendants(
     sourceFile,
     component.node,
     importMap,
-    options.testProviders ?? []
+    options.testProviders ?? [],
+    types,
+    options.fixtures ?? {}
   );
 
+  // A package component that needs a provider (`<Authenticated>` → `<Refine>`): a declared
+  // entry whose wrap renders that provider is mounted, whichever module it is declared for
+  for (const el of descendants.providerBound) {
+    const entry = (options.testProviders ?? []).find((p) => p.wrap && new RegExp(`<${el.provider}\\b`).test(p.wrap));
+    const mounted = [...providerRequirements, ...descendants.providerRequirements].some((r) => r.customProvider === entry);
+    if (entry && !mounted) {
+      providerRequirements.push({ kind: 'custom', sourcePackage: entry.module, hooksUsed: [], customProvider: entry });
+      if (!providers.includes(entry.module)) providers.push(entry.module);
+    }
+  }
+
   return {
+    modelVersion: MODEL_VERSION,
+    lines: linesOf(component.node),
     name: component.name,
     sourcePath,
     exportKind: component.exportKind,
@@ -222,7 +305,9 @@ export function analyzeAdvancedComponent(
     diagnostics,
     descendantHooks: descendants.hooks,
     descendantProviderRequirements: descendants.providerRequirements,
+    providerBoundElements: descendants.providerBound.length > 0 ? descendants.providerBound : undefined,
     navigations: navigations.length > 0 ? navigations : undefined,
+    pageHooks: pageHooks.length > 0 ? pageHooks : undefined,
   };
 }
 
@@ -319,19 +404,25 @@ function collectDescendants(
   targetFile: ts.SourceFile,
   targetNode: ComponentFunction,
   targetImports: Map<string, ImportedBinding>,
-  testProviders: TestProviderDefinition[]
-): { hooks: DescendantHookModel[]; providerRequirements: ProviderRequirementModel[] } {
+  testProviders: TestProviderDefinition[],
+  types: () => TypeFixtures,
+  declaredFixtures: DeclaredFixtures
+): { hooks: DescendantHookModel[]; providerRequirements: ProviderRequirementModel[]; providerBound: ProviderBoundElementModel[] } {
   const hooks: DescendantHookModel[] = [];
   const providerRequirements: ProviderRequirementModel[] = [];
+  const providerBound: ProviderBoundElementModel[] = [];
   const visited = new Set<string>([path.resolve(targetFile.fileName)]);
-  const queue: Array<{ file: string; root: ts.Node; imports: Map<string, ImportedBinding>; depth: number }> = [
-    { file: targetFile.fileName, root: targetNode, imports: targetImports, depth: 0 },
+  // `provided`: provider components (`Refine`) rendered by the file or a file above it
+  const queue: Array<{ file: string; root: ts.Node; imports: Map<string, ImportedBinding>; depth: number; provided: Set<string> }> = [
+    { file: targetFile.fileName, root: targetNode, imports: targetImports, depth: 0, provided: new Set() },
   ];
 
   while (queue.length > 0) {
-    const { file, root, imports, depth } = queue.shift()!;
+    const { file, root, imports, depth, provided: above } = queue.shift()!;
     if (depth >= MAX_DESCENDANT_DEPTH) continue;
 
+    const provided = new Set([...above, ...renderedProviders(root, imports)]);
+    providerBound.push(...providerBoundElements(root, imports, file, provided));
     for (const tag of renderedComponentTags(root)) {
       const imported = imports.get(tag);
       if (!imported || isAssetModule(imported.source)) continue;
@@ -362,10 +453,79 @@ function collectDescendants(
         });
       }
 
-      queue.push({ file: childFile, root: childSf, imports: childImportMap, depth: depth + 1 });
+      // The child's own view-model hooks: mocked with a resting value when one can be built
+      // safely; otherwise they run for real, as before
+      const childPageHooks = analyzePageHooks(
+        childSf,
+        [
+          ...childImports.unclassifiedHooks,
+          ...childImports.wrappingHooks,
+          ...packageHookImports(childImports.unregisteredPackageHooks, childImportMap),
+        ],
+        (hook, call, usage) =>
+          types().hookResult({ file: call.getSourceFile().fileName, start: call.getStart(), end: call.end }, hook.localName, usage),
+        declaredFixtures
+      );
+      for (const page of childPageHooks) {
+        if (page.resultFixture?.unavailable) continue;
+        if (hooks.some((h) => h.fromFile === childFile && h.hookName === page.hookName && h.kind !== 'page')) {
+          // A server-state wrapper returning its own object: the page reading replaces the query one
+          const at = hooks.findIndex((h) => h.fromFile === childFile && h.hookName === page.hookName);
+          hooks.splice(at, 1);
+        }
+        const info = childImports.dependencies.find((d) => d.specifiers.includes(page.hookName));
+        hooks.push({
+          ...page,
+          fromFile: childFile,
+          moduleFile: info?.resolvedFile ?? resolveLocalModule(page.source, childFile),
+          siblingSpecifiers: info?.specifiers ?? [page.hookName],
+          exportName: page.importedName ?? page.hookName,
+        });
+      }
+
+      queue.push({ file: childFile, root: childSf, imports: childImportMap, depth: depth + 1, provided });
     }
   }
-  return { hooks, providerRequirements };
+  return { hooks, providerRequirements, providerBound };
+}
+
+/** Provider components (`Refine`, `Formik`) rendered in `root`. */
+function renderedProviders(root: ts.Node, imports: Map<string, ImportedBinding>): string[] {
+  const providers = new Set(PROVIDER_BOUND_PACKAGES.map((r) => r.provider));
+  return [...renderedComponentTags(root)]
+    .map((tag) => imports.get(tag)?.importedName)
+    .filter((name): name is string => Boolean(name && providers.has(name)));
+}
+
+/**
+ * `<Authenticated>` from @refinedev/core and the like, rendered in `root` when their provider
+ * (`<Refine>`) is not rendered by this file or by a file above it in the render chain.
+ */
+function providerBoundElements(
+  root: ts.Node,
+  imports: Map<string, ImportedBinding>,
+  file: string,
+  provided: Set<string>
+): ProviderBoundElementModel[] {
+  const found: ProviderBoundElementModel[] = [];
+  const walk = (node: ts.Node): void => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const local = node.tagName.getText().split('.')[0]!;
+      const imported = /^[A-Z]/.test(local) ? imports.get(local) : undefined;
+      const rule = imported && PROVIDER_BOUND_PACKAGES.find((r) => r.source.test(imported.source));
+      if (
+        imported && rule &&
+        !rule.except.has(imported.importedName) &&
+        !provided.has(rule.provider) &&
+        !found.some((f) => f.tag === local)
+      ) {
+        found.push({ tag: local, source: imported.source, provider: rule.provider, file, lines: linesOf(node) });
+      }
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(root);
+  return found;
 }
 
 /** JSX tag names that refer to components (`Foo`, root `Dialog` of `Dialog.Content`). */
@@ -417,7 +577,8 @@ function analyzeAdvancedImports(
   providers: string[];
   providerRequirements: ProviderRequirementModel[];
   hookSourceMap: Map<string, HookImportInfo>;
-  unclassifiedHooks: string[];
+  unclassifiedHooks: PageHookImport[];
+  wrappingHooks: PageHookImport[];
   unregisteredPackageHooks: Array<{ source: string; hooks: string[] }>;
 } {
   const unregisteredPackageHooks: Array<{ source: string; hooks: string[] }> = [];
@@ -425,7 +586,8 @@ function analyzeAdvancedImports(
   const providers: string[] = [];
   const providerRequirements: ProviderRequirementModel[] = [];
   const hookSourceMap = new Map<string, HookImportInfo>();
-  const unclassifiedHooks: string[] = [];
+  const unclassifiedHooks: PageHookImport[] = [];
+  const wrappingHooks: PageHookImport[] = [];
 
   const addProviderReq = (kind: ProviderKind, sourcePackage: string, hooksUsed: string[]) => {
     if (!providers.includes(sourcePackage)) providers.push(sourcePackage);
@@ -558,8 +720,14 @@ function analyzeAdvancedImports(
       else if (moduleAnalysis.kind === 'context') kind = 'context';
 
       if (!kind) {
-        unclassifiedHooks.push(spec);
+        unclassifiedHooks.push({ localName: spec, importedName, source, moduleFile: localFile });
         continue;
+      }
+
+      // A page hook that only uses useQuery/useMutation inside: unit tests mock it as a page
+      // hook; integration keeps mocking its request at the network boundary.
+      if (moduleAnalysis.kind === 'server-state' && moduleAnalysis.returnsResult === false) {
+        wrappingHooks.push({ localName: spec, importedName, source, moduleFile: localFile });
       }
 
       const providerKind: ProviderKind =
@@ -575,6 +743,7 @@ function analyzeAdvancedImports(
     providerRequirements,
     hookSourceMap,
     unclassifiedHooks,
+    wrappingHooks,
     unregisteredPackageHooks,
   };
 }
@@ -626,7 +795,7 @@ function collectHookBindings(
       const callee = call.expression.getText();
       const info = hookSourceMap.get(callee);
       if (info) {
-        const binding: HookBindingModel = { hookName: callee, source: info.source, kind: info.kind };
+        const binding: HookBindingModel = { hookName: callee, source: info.source, kind: info.kind, lines: linesOf(node) };
         if (info.customProvider) binding.customProvider = info.customProvider;
 
         if (info.moduleAnalysis) {
@@ -716,3 +885,25 @@ function collectHookBindings(
   else if (root.body) visit(root.body);
   return hookBindings;
 }
+
+function packageHookImports(
+  unregistered: Array<{ source: string; hooks: string[] }>,
+  importMap: Map<string, ImportedBinding>
+): PageHookImport[] {
+  return unregistered.flatMap(({ source, hooks }) =>
+    hooks.map((localName) => ({
+      localName,
+      importedName: importMap.get(localName)?.importedName ?? localName,
+      source,
+      moduleFile: '',
+    }))
+  );
+}
+
+function isPackageHook(binding: HookBindingModel, packageHooks: PageHookImport[]): boolean {
+  return packageHooks.some((p) => p.localName === binding.hookName && p.source === binding.source);
+}
+
+/** Prop types the planner gives a value of its own: a real form, a component, a ref, a React node. */
+const HANDLED_PROP_TYPE =
+  /^(?:UseFormReturn|Control)\b|^(?:React\.)?(?:ComponentType|FC|FunctionComponent|ElementType|ComponentClass|ExoticComponent|ForwardRefExoticComponent|JSXElementConstructor|RefObject|MutableRefObject|Ref|RefCallback)\b|^(?:LucideIcon|IconType|Icon|TablerIcon|PhosphorIcon)$|^(?:React\.)?(?:ReactNode|ReactElement)$|^JSX\.Element$/;

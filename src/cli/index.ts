@@ -7,7 +7,7 @@ import { runConfigCommand } from './commands/config.command';
 import { runCreateCommand } from './commands/create.command';
 import { runRenovateCommand } from './commands/renovate.command';
 import { runDoctorCommand } from './commands/doctor.command';
-import { runCreateTest, parseCreateTestArgs} from './commands/create-test-command';
+import { runCreateTestAndValidate, parseCreateTestArgs } from './commands/create-test-command';
 import { runInspectComponent, parseInspectComponentArgs } from './commands/inspect-component-command';
 import { showHelp } from './help';
 import { handleError } from '../core/errors';
@@ -60,9 +60,7 @@ function main() {
                 console.error(parsed.error);
                 process.exit(1);
                 }
-                const result = runCreateTest(parsed);
-                console.log(result.output);
-                process.exit(result.exitCode);
+                process.exit(runCreateTestAndValidate(parsed));
             }
 
             console.error(

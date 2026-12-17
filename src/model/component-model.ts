@@ -6,6 +6,18 @@ export type PropKind = 'primitive' | 'function' | 'object' | 'array' | 'union' |
 export type ModeName = 'basic' | 'intermediate' | 'advanced';
 export type TestType = 'unit' | 'integration';
 
+/**
+ * Version of the ComponentModel / TestFileModel contract. Bump it when a field changes
+ * meaning or a required field is added, so stored models and renderers can tell them apart.
+ */
+export const MODEL_VERSION = 2;
+
+/** 1-based, inclusive line span of the source a model item was read from. */
+export interface SourceLines {
+  start: number;
+  end: number;
+}
+
 export interface PropShapeField {
   name: string;
   type: string;
@@ -13,15 +25,23 @@ export interface PropShapeField {
 }
 
 export interface PropModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   name: string;
   type: string;
   required: boolean;
   kind: PropKind;
   fields?: PropShapeField[];
   unionLiterals?: string[];
+  /** Sample value code built from the prop's TypeScript type, for shapes not modeled above. */
+  sample?: string;
+  /** Advanced: why no value of the prop's type can be built (it is never given a made-up one). */
+  noValue?: string;
 }
 
 export interface ElementModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   tag: string;
   role?: 'heading' | 'button' | 'paragraph' | 'textbox' | 'combobox' | 'checkbox' | 'form';
   textContent?: string;
@@ -44,6 +64,8 @@ export interface ElementModel {
 }
 
 export interface StateModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   name: string;
   setterName: string;
   initialValueExpression: string;
@@ -51,14 +73,22 @@ export interface StateModel {
 }
 
 export interface ListRenderModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   sourceKind: 'prop' | 'state';
   sourceName: string;
   itemVar: string;
   renderedTag: string;
   itemFields: string[]; // e.g., ['title'] when rendering item.title
+  /** Fields rendered as text (`<li>{item.label}</li>`), not only used in attributes (`key={item.id}`). */
+  displayFields?: string[];
+  /** When the list is on screen (same notation as ElementModel.visibleWhen). */
+  visibleWhen?: string;
 }
 
 export interface AsyncFlowModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   trigger: 'mount' | 'submit' | 'click';
   sourceDependency?: string; // e.g., 'fetchUsers' or 'useLogin'
   loadingText?: string;
@@ -69,6 +99,8 @@ export interface AsyncFlowModel {
 }
 
 export interface InteractionModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   event: 'onClick' | 'onChange' | 'onSubmit';
   elementTag: string;
   elementText?: string;
@@ -79,6 +111,8 @@ export interface InteractionModel {
 }
 
 export interface ConditionModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   kind: 'logical-and' | 'ternary';
   conditionProp: string;
   renderedTag: string;
@@ -92,13 +126,20 @@ export interface DependencyModel {
   supportedInBasic: boolean;
   /** Resolved to a project file (relative import or tsconfig alias), not a package. */
   local?: boolean;
+  /** Mock only `specifiers` and keep the module's other exports real (vi.mock + importOriginal). */
+  partialMock?: boolean;
   /** Local name of the default import (`import api from './api'`), also listed in `specifiers`. */
   defaultSpecifier?: string;
   /** Absolute path of the project file, when `local`. */
   resolvedFile?: string;
+  /** Imports rendered through a member tag (`<Ctx.Provider>`): kept real in the mock. */
+  keepReal?: string[];
 }
 
 export interface ComponentModel {
+  modelVersion: number;
+  /** Lines of the component function. */
+  lines?: SourceLines;
   name: string;
   sourcePath: string;
   exportKind: ExportKind;
@@ -119,6 +160,13 @@ export interface ComponentModel {
   descendantHooks?: DescendantHookModel[];
   /** Provider requirements of rendered child components (Advanced integration). */
   descendantProviderRequirements?: ProviderRequirementModel[];
+  /** Project hooks of no modeled kind, mocked in unit tests with a value built from their type. */
+  pageHooks?: HookBindingModel[];
+  /**
+   * Package components rendered by the target or its children that only work under a
+   * provider (`<Authenticated>` needs `<Refine>`), when that provider is not rendered with them.
+   */
+  providerBoundElements?: ProviderBoundElementModel[];
   /** `navigate(...)` calls and what triggers them (Advanced). */
   navigations?: NavigationModel[];
   /**
@@ -126,6 +174,18 @@ export interface ComponentModel {
    * used to decide which conditionally rendered elements are on screen. Never set by analyzers.
    */
   renderEnv?: Record<string, unknown>;
+}
+
+export interface ProviderBoundElementModel {
+  /** Tag as written (`Authenticated`). */
+  tag: string;
+  /** Package it is imported from (`@refinedev/core`). */
+  source: string;
+  /** Provider component it needs above it (`Refine`). */
+  provider: string;
+  /** File that renders it (the target, or a child component). */
+  file: string;
+  lines?: SourceLines;
 }
 
 /** A hook called by a child component that the target renders (directly or further down). */
@@ -141,6 +201,8 @@ export interface DescendantHookModel extends HookBindingModel {
 }
 
 export interface ConditionModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   kind: 'logical-and' | 'ternary';
   conditionProp: string;
   renderedTag: string;
@@ -246,9 +308,13 @@ export type HookBindingKind =
   | 'session'
   | 'i18n'
   | 'context'
-  | 'custom';
+  | 'custom'
+  /** A project hook of no modeled kind (a page's view-model hook): mocked in unit tests. */
+  | 'page';
 
 export interface HookBindingModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   hookName: string;
   source: string;
   kind: HookBindingKind;
@@ -273,6 +339,8 @@ export interface HookBindingModel {
   importedName?: string;
   /** Source span of the hook call in the component file (type lookups). */
   callSpan?: [number, number];
+  /** kind 'page': the resting value its unit-test mock returns (`value: undefined` when unused). */
+  resultFixture?: FixtureModel;
 }
 
 export interface NetworkBoundaryModel {
@@ -289,7 +357,8 @@ export interface NetworkBoundaryModel {
  */
 export interface FixtureModel {
   value?: unknown;
-  source?: 'type' | 'config';
+  /** Built from the TypeScript type, declared in ruckus.json, or read from the hook's source. */
+  source?: 'type' | 'config' | 'source';
   /** Why no value could be built (shown in skipped scenarios). */
   unavailable?: string;
   /** The value can never be null/undefined (a transformed result is still truthy). */
@@ -305,6 +374,8 @@ export interface DataConstraint {
 }
 
 export interface NavigationModel {
+  /** Where the analyzer read it (evidence for scenarios built from it). */
+  lines?: SourceLines;
   /** Source of the call, for messages: `navigate({ to: '/' })`. */
   callText: string;
   /** Matchers for toHaveBeenCalledWith: `{ to: "/" }`, `expect.objectContaining({ to: "/tasks" })`. */

@@ -1,4 +1,4 @@
-import type { TestType } from './component-model.js';
+import type { SourceLines, TestType } from './component-model.js';
 import type { Diagnostic } from './diagnostic.js';
 
 export interface ImportModel {
@@ -50,8 +50,31 @@ export interface AssertionModel {
   count?: number;
 }
 
+export type EvidenceConfidence = 'high' | 'medium' | 'low';
+
+/**
+ * Why a scenario exists: the source it was read from, the pattern recognized there, and how
+ * directly the assertion follows from it.
+ *   high   - the asserted text, label or call is written in the source, and the test controls
+ *            every value it depends on (props, local state, mocked boundaries);
+ *   medium - the assertion also relies on a value the generator chose for a mock (a fixture
+ *            built from a type or from a hook's source); a value declared in ruckus.json
+ *            "fixtures" is the developer's own and keeps the scenario high;
+ *   low    - inferred; never rendered as a test, only reported as a draft.
+ */
+export interface ScenarioEvidence {
+  /** Recognized pattern, e.g. 'conditional-render', 'click-handler', 'mutation-hook'. */
+  pattern: string;
+  /** Source file the pattern was found in (absolute path). */
+  file: string;
+  lines: SourceLines;
+  confidence: EvidenceConfidence;
+}
+
 export interface TestScenarioModel {
   title: string;
+  /** Required: at least one entry pointing at the source the scenario was built from. */
+  evidence: ScenarioEvidence[];
   props: GeneratedPropValue[];
   arrangement: SetupModel[];
   actions: UserActionModel[];
@@ -62,6 +85,8 @@ export interface TestScenarioModel {
 }
 
 export interface TestFileModel {
+  /** MODEL_VERSION the planner produced this model with. */
+  modelVersion: number;
   componentName: string;
   componentImportPath: string;
   testType: TestType;
@@ -114,6 +139,11 @@ export interface TestWrapperModel {
   setup?: string[];
   /** kind 'custom': JSX with a {children} slot where the component is rendered. */
   wrap?: string;
+  /**
+   * kind 'form-provider': component props the host's real form is passed to
+   * (`form: UseFormReturn` → the form, `control: Control` → its control).
+   */
+  formProps?: Record<string, 'form' | 'control'>;
 }
 
 export interface SkippedScenarioModel {

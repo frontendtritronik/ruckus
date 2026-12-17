@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import type { DataConstraint, HookBindingModel, NavigationModel } from '../model/component-model.js';
-import { extractDirectText, type ComponentFunction } from './core/ast-utils.js';
+import { extractDirectText, linesOf, type ComponentFunction } from './core/ast-utils.js';
 import { OPAQUE, UNKNOWN, literalValue } from './core/literal-value.js';
 import { fixtureCode } from './core/fixture-value.js';
 
@@ -58,6 +58,7 @@ function describeCall(
     navigateVar,
     routerHook: navigateVars.get(navigateVar)!,
     conditions: [],
+    lines: linesOf(call),
   };
   const { matchers, targetPath } = expectedArguments(call);
   nav.expectedArgs = matchers;

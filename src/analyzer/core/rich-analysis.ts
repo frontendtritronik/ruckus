@@ -14,6 +14,7 @@ import {
   LAYOUT_TAGS,
   branchMessageText,
   collectItemPropertyAccesses,
+  collectItemDisplayFields,
   extractBoundExpression,
   extractDirectText,
   extractRootJsxTag,
@@ -22,6 +23,7 @@ import {
   hasBooleanAttr,
   inferStateType,
   inspectJsxBranch,
+  linesOf,
   mapTagToRole,
   type ComponentFunction,
 } from './ast-utils.js';
@@ -59,8 +61,24 @@ export function analyzeStateAndAsync(
   const asyncFlows: AsyncFlowModel[] = [];
   const contextCalls: string[] = [];
 
-  const findCalledDependency = (text: string): string | undefined =>
-    Array.from(importedSpecifiers).find((spec) => new RegExp(`\\b${spec}\\b`).test(text));
+  // The imported function the code calls (`await saveTask(…)`), preferring awaited calls.
+  // A name that only appears as an argument (`api.get(API_ENDPOINTS.X)`) is not a dependency
+  // the flow calls, and mocking it would break the code that reads it.
+  const findCalledDependency = (scope: ts.Node): string | undefined => {
+    let awaited: string | undefined;
+    let called: string | undefined;
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && importedSpecifiers.has(node.expression.text)) {
+        const name = node.expression.text;
+        const parent = node.parent;
+        if (!awaited && parent && ts.isAwaitExpression(parent)) awaited = name;
+        called ??= name;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(scope);
+    return awaited ?? called;
+  };
 
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
@@ -69,8 +87,8 @@ export function analyzeStateAndAsync(
 
       if (calleeText === 'useEffect' || calleeText === 'React.useEffect') {
         effects.push('useEffect');
-        const calledDep = findCalledDependency(node.getText());
-        if (calledDep) asyncFlows.push({ trigger: 'mount', sourceDependency: calledDep });
+        const calledDep = findCalledDependency(node);
+        if (calledDep) asyncFlows.push({ trigger: 'mount', sourceDependency: calledDep, lines: linesOf(node) });
       }
     }
 
@@ -98,6 +116,7 @@ export function analyzeStateAndAsync(
             setterName: secondEl.name.text,
             initialValueExpression: initArg ? initArg.getText() : 'undefined',
             inferredType: inferStateType(initArg),
+            lines: linesOf(node),
           });
         }
       }
@@ -109,7 +128,7 @@ export function analyzeStateAndAsync(
       node !== fnNode &&
       node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
     ) {
-      const calledDep = findCalledDependency(node.getText());
+      const calledDep = findCalledDependency(node);
       if (calledDep) {
         const handlerName =
           ts.isFunctionDeclaration(node) && node.name
@@ -121,6 +140,7 @@ export function analyzeStateAndAsync(
           trigger: handlerName && /submit/i.test(handlerName) ? 'submit' : 'click',
           sourceDependency: calledDep,
           handlerName,
+          lines: linesOf(node),
         });
       }
     }
@@ -232,11 +252,46 @@ export function analyzeJsxTree(
   };
   collectLocalHandlers(body);
 
+  // Overlays (Popover, Dialog, DropdownMenu, …): their content is only rendered while open.
+  // Each entry is the open condition of an enclosing overlay root, `false` when closed.
+  const overlayOpen: string[] = [];
+
+  // `const emptyState = (<div>…</div>)`: JSX kept in a variable is on screen only where the
+  // variable is rendered as a child (`{emptyState}`), not where it is declared or passed on
+  const jsxVars = new Map<string, ts.Expression>();
+  const expanding = new Set<string>();
+  if (ts.isBlock(body)) {
+    for (const stmt of body.statements) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      for (const decl of stmt.declarationList.declarations) {
+        let init = decl.initializer;
+        while (init && ts.isParenthesizedExpression(init)) init = init.expression;
+        if (init && ts.isIdentifier(decl.name) && (ts.isJsxElement(init) || ts.isJsxSelfClosingElement(init) || ts.isJsxFragment(init))) {
+          jsxVars.set(decl.name.text, init);
+        }
+      }
+    }
+  }
+
   // Pass 2: elements, interactions, conditionals, lists, hook-driven UI
-  const visit = (node: ts.Node, wrappingLabel?: string, visibleWhen?: string): void => {
+  const visit = (node: ts.Node, wrappingLabel?: string, outerVisibleWhen?: string): void => {
     if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
       const opening = ts.isJsxElement(node) ? node.openingElement : node;
       const tag = opening.tagName.getText();
+      const overlayRoot = OVERLAY_ROOT.test(tag);
+      const visibleWhen = OVERLAY_CONTENT.test(tag)
+        ? andCondition(outerVisibleWhen, overlayOpen[overlayOpen.length - 1] ?? 'false')
+        : outerVisibleWhen;
+      if (overlayRoot) {
+        const openExpr = getExprAttr(opening.attributes, 'open');
+        overlayOpen.push(
+          hasBooleanAttr(opening.attributes, 'defaultOpen') || hasBooleanAttr(opening.attributes, 'open') || openExpr === 'true'
+            ? 'true'
+            : openExpr && /^[\w$.?!]+$/.test(openExpr)
+              ? openExpr
+              : 'false'
+        );
+      }
       const children = ts.isJsxElement(node) ? node.children : undefined;
 
       const currentLabel =
@@ -315,6 +370,7 @@ export function analyzeJsxTree(
             ? { mixedText: true }
             : {}),
           ...(listItem ? { listItem } : {}),
+          lines: linesOf(node),
         });
       } else if (/^[a-z]/.test(tag) && !LAYOUT_TAGS.has(tag)) {
         diagnostics.push(options.unsupportedElement(tag));
@@ -347,18 +403,35 @@ export function analyzeJsxTree(
             : localHandlerToProp.get(cleanHandler),
           handlerName: /^[A-Za-z_$][\w$]*$/.test(cleanHandler) ? cleanHandler : undefined,
           visibleWhen,
+          lines: linesOf(opening),
         });
       }
 
       if (children) {
         for (const child of children) visit(child, currentLabel, visibleWhen);
       }
+      if (overlayRoot) overlayOpen.pop();
       return;
+    }
+    const visibleWhen = outerVisibleWhen;
+
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && jsxVars.has(node.name.text)) return;
+    if (ts.isJsxExpression(node) && node.expression && ts.isIdentifier(node.expression)) {
+      const name = node.expression.text;
+      const jsx = jsxVars.get(name);
+      if (jsx && !expanding.has(name)) {
+        expanding.add(name);
+        visit(jsx, wrappingLabel, visibleWhen);
+        expanding.delete(name);
+        return;
+      }
     }
 
     if (ts.isJsxExpression(node) && node.expression) {
       const expr = node.expression;
+      const listsBefore = lists.length;
       collectPropConditionsAndLists(expr, propNames, stateNames, conditions, lists);
+      for (const list of lists.slice(listsBefore)) if (visibleWhen) list.visibleWhen = visibleWhen;
       if (hookBindings.length > 0) detectHookDrivenUi(expr, hookBindings);
       visitBranches(expr, wrappingLabel, visibleWhen);
       return;
@@ -419,6 +492,13 @@ export function analyzeJsxTree(
       for (const arg of e.arguments) visit(arg, label, each);
       return;
     }
+    // `{isEmpty && emptyState}`: the variable's JSX renders under this branch's condition
+    if (ts.isIdentifier(e) && jsxVars.has(e.text) && !expanding.has(e.text)) {
+      expanding.add(e.text);
+      visit(jsxVars.get(e.text)!, label, visibleWhen);
+      expanding.delete(e.text);
+      return;
+    }
     visit(e, label, visibleWhen);
   };
 
@@ -463,6 +543,7 @@ function collectPropConditionsAndLists(
         renderedTag: branch.tag,
         renderedText: branch.text,
         boundProp: branch.boundIdent && propNames.has(branch.boundIdent) ? branch.boundIdent : undefined,
+        lines: linesOf(expr),
       });
     }
   }
@@ -480,6 +561,7 @@ function collectPropConditionsAndLists(
         renderedText: trueBranch.text,
         falseRenderedTag: falseBranch.tag,
         falseRenderedText: falseBranch.text,
+        lines: linesOf(expr),
       });
     }
   }
@@ -501,8 +583,10 @@ function collectPropConditionsAndLists(
           sourceKind: stateNames.has(sourceName) ? 'state' : 'prop',
           sourceName,
           itemVar,
-          renderedTag: extractRootJsxTag(callback.body) ?? 'li',
+          renderedTag: listItemRoot(callback.body),
           itemFields: collectItemPropertyAccesses(callback.body, itemVar),
+          displayFields: collectItemDisplayFields(callback.body, itemVar),
+          lines: linesOf(expr),
         });
       }
     }
@@ -582,4 +666,29 @@ function isEarlyReturnGuard(statement: ts.Statement): statement is ts.IfStatemen
   const then = statement.thenStatement;
   if (ts.isReturnStatement(then)) return true;
   return ts.isBlock(then) && then.statements.length > 0 && ts.isReturnStatement(then.statements[then.statements.length - 1]!);
+}
+
+/** Radix/shadcn-style overlay roots (`Popover`, `DropdownMenu`, `Dialog.Root`) and their content parts. */
+const OVERLAY_ROOT =
+  /^(?:Popover|DropdownMenu|Dialog|AlertDialog|Sheet|Drawer|Tooltip|HoverCard|ContextMenu|Menubar|Select|Collapsible|NavigationMenu)(?:\.Root)?$/;
+const OVERLAY_CONTENT =
+  /^(?:Popover|DropdownMenu|Dialog|AlertDialog|Sheet|Drawer|Tooltip|HoverCard|ContextMenu|Menubar|Select|Collapsible|NavigationMenu)(?:Content|\.Content)$/;
+
+/**
+ * The element each item renders in. A fragment, or an item rendered bare
+ * (`<Fragment key={i}>{action}</Fragment>`), gives no element of its own: '' (adjacent
+ * items then merge into one text node, so they cannot be matched one by one).
+ */
+function listItemRoot(body: ts.ConciseBody): string {
+  let e: ts.Node = body;
+  if (ts.isBlock(e)) {
+    const ret = e.statements.find(ts.isReturnStatement);
+    if (!ret?.expression) return extractRootJsxTag(body) ?? '';
+    e = ret.expression;
+  }
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isJsxFragment(e)) return '';
+  const tag = ts.isJsxElement(e) ? e.openingElement.tagName.getText() : ts.isJsxSelfClosingElement(e) ? e.tagName.getText() : undefined;
+  if (tag === undefined) return '';
+  return /^(?:React\.)?Fragment$/.test(tag) ? '' : tag;
 }

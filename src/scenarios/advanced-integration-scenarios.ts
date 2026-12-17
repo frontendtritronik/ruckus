@@ -14,13 +14,17 @@ import type {
   TestScenarioModel,
   TestWrapperModel,
   UserActionModel,
+  ScenarioEvidence,
 } from '../model/test-model.js';
+import { evidenceAt } from './evidence.js';
+import { MODEL_VERSION } from '../model/component-model.js';
 import * as path from 'node:path';
 import type { TestProviderDefinition } from '../config/test-providers.js';
 import { rebaseModuleSpecifier, resolveComponentImportPath } from '../renderer/import-path.js';
 import { I18N_DEFAULT, type AdvancedScenarioPlanResult } from './advanced-scenarios.js';
-import { buildRequiredPropsAndArrangement } from './intermediate-scenarios.js';
-import { buildSubmitActions } from './shared.js';
+import { buildRequiredPropsAndArrangement, formHostWrapper } from './intermediate-scenarios.js';
+import { browserApiStubs } from './browser-stubs.js';
+import { buildSubmitActions, providerBoundRefusals } from './shared.js';
 import { dropCoveredSkips, integrationHookEnv, isVisible, pickVisibleHeading, withRenderEnv } from './visibility.js';
 import {
   addDependentRequestScenarios,
@@ -77,7 +81,7 @@ export function planAdvancedIntegrationScenarios(
       : { from: componentImportPath, named: [component.name] },
   ];
   const wrappers: TestWrapperModel[] = [];
-  const setup: SetupModel[] = [];
+  const setup: SetupModel[] = [...browserApiStubs(component, 'project')];
   const skipped: SkippedScenarioModel[] = [];
   const boundaryUses: BoundaryUse[] = [];
   const packageMocks: ModuleMockModel[] = [];
@@ -131,8 +135,9 @@ export function planAdvancedIntegrationScenarios(
     }
   }
 
-  if (providerReqs.some((p) => p.kind === 'form')) {
-    wrappers.push({ kind: 'form-provider' });
+  const formHost = formHostWrapper(component.props);
+  if (formHost || providerReqs.some((p) => p.kind === 'form')) {
+    wrappers.push(formHost ?? { kind: 'form-provider' });
     imports.push({ from: 'react-hook-form', named: ['FormProvider', 'useForm'] });
   }
 
@@ -156,6 +161,8 @@ export function planAdvancedIntegrationScenarios(
     }
     for (const statement of provider.reset) setup.push({ statement });
   }
+  const unprovided = providerBoundRefusals(component, 'integration', declared.map((p) => p.wrap ?? ''));
+  if (unprovided.length > 0) return { testFileModel: null, diagnostics: [...diagnostics, ...unprovided] };
 
   // 2. Hook dependencies -----------------------------------------------------
   for (const binding of bindings) {
@@ -255,6 +262,7 @@ export function planAdvancedIntegrationScenarios(
   // same boundary (and stay pending), their stores are reset, i18n returns keys.
   const childNotes = new Set<string>();
   for (const child of component.descendantHooks ?? []) {
+    if (child.kind === 'page') continue; // children's own hooks run for real in integration
     const integ = child.integration;
     const childName = child.fromFile.split(/[\\/]/).pop();
     if (child.kind === 'query' || child.kind === 'mutation') {
@@ -331,9 +339,11 @@ export function planAdvancedIntegrationScenarios(
     title: string,
     overrides: MockBehaviorOverride[],
     actions: UserActionModel[],
-    assertions: TestScenarioModel['assertions']
+    assertions: TestScenarioModel['assertions'],
+    evidence: ScenarioEvidence[]
   ): TestScenarioModel => ({
     title,
+    evidence,
     props: base.props,
     arrangement: base.arrangement,
     mockOverrides: overrides,
@@ -349,6 +359,8 @@ export function planAdvancedIntegrationScenarios(
     scenarios.push(
       scenario(`renders ${heading.text} heading with real providers`, pendingMountRequests(), [], [
         { kind: 'async-visible-heading', target: heading.text },
+      ], [
+        evidenceAt(view, 'heading', view.elements.find((el) => el.role === 'heading' && el.textContent === heading.text)),
       ])
     );
   } else if (heading.hiddenBy) {
@@ -384,6 +396,7 @@ export function planAdvancedIntegrationScenarios(
 
   return {
     testFileModel: {
+      modelVersion: MODEL_VERSION,
       componentName: component.name,
       componentImportPath,
       testType: 'integration',
@@ -426,7 +439,8 @@ function addMutationScenarios(ctx: IntegrationDataContext, binding: HookBindingM
       `calls ${request} when the form is submitted`,
       [...others, { exportName: request, behavior: 'pending' }],
       actions,
-      [{ kind: 'async-called-times', target: request, count: 1 }]
+      [{ kind: 'async-called-times', target: request, count: 1 }],
+      [evidenceAt(component, 'mutation-hook', binding), evidenceAt(component, 'form-submit', component.interactions.find((i) => i.event === 'onSubmit'))]
     )
   );
 
@@ -436,7 +450,8 @@ function addMutationScenarios(ctx: IntegrationDataContext, binding: HookBindingM
         `shows "${binding.loadingText}" while ${request} is pending`,
         [...others, { exportName: request, behavior: 'pending' }],
         actions,
-        [{ kind: 'async-visible-text', target: binding.loadingText }]
+        [{ kind: 'async-visible-text', target: binding.loadingText }],
+        [evidenceAt(component, 'mutation-hook-loading', binding)]
       )
     );
   }
@@ -447,7 +462,8 @@ function addMutationScenarios(ctx: IntegrationDataContext, binding: HookBindingM
         `shows an error message when ${request} fails`,
         [...others, { exportName: request, behavior: 'reject' }],
         actions,
-        [{ kind: 'async-visible-text', target: binding.errorText }]
+        [{ kind: 'async-visible-text', target: binding.errorText }],
+        [evidenceAt(component, 'mutation-hook-error', binding)]
       )
     );
   }
@@ -468,7 +484,8 @@ function addQueryScenarios(ctx: IntegrationDataContext, binding: HookBindingMode
         `shows "${binding.loadingText}" while ${request} is pending`,
         [...others, ...names.map((n) => ({ exportName: n, behavior: 'pending' as const }))],
         [],
-        [{ kind: 'async-visible-text', target: binding.loadingText }]
+        [{ kind: 'async-visible-text', target: binding.loadingText }],
+        [evidenceAt(ctx.view, 'query-hook-loading', binding)]
       )
     );
   }
@@ -479,7 +496,8 @@ function addQueryScenarios(ctx: IntegrationDataContext, binding: HookBindingMode
         `shows an error message when ${request} fails`,
         [...others, ...names.map((n) => ({ exportName: n, behavior: 'reject' as const }))],
         [],
-        [{ kind: 'async-visible-text', target: binding.errorText }]
+        [{ kind: 'async-visible-text', target: binding.errorText }],
+        [evidenceAt(ctx.view, 'query-hook-error', binding)]
       )
     );
 
@@ -502,6 +520,11 @@ function addQueryScenarios(ctx: IntegrationDataContext, binding: HookBindingMode
           [
             { kind: 'async-called-times', target: request, count: 2 },
             ...(success ? [success.assertion] : []),
+          ],
+          [
+            evidenceAt(ctx.view, 'query-hook-error', binding),
+            evidenceAt(ctx.view, 'retry-button', ctx.view.elements.find((el) => el.role === 'button' && el.textContent === binding.retryText)),
+            ...(success ? [success.evidence] : []),
           ]
         )
       );

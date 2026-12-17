@@ -282,7 +282,8 @@ describe('hooks used by child components', () => {
       `import { BetaBadge } from '../widgets/beta-badge'\nexport function Home() { return <main><h1>Home</h1><BetaBadge /></main> }`
     );
     const { code } = generate(componentPath, 'advanced');
-    expect(code).toContain(`vi.mock('../flags/flags.store', () => ({`);
+    // Partial: barrels and other files may import the module's other exports
+    expect(code).toContain(`vi.mock('../flags/flags.store', async (importOriginal) => ({`);
     expect(code).toContain('  useFlags: vi.fn(() => ({ beta: vi.fn() })),');
   });
 

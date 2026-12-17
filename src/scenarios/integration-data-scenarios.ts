@@ -8,7 +8,9 @@ import type {
   TestScenarioModel,
   TestWrapperModel,
   UserActionModel,
+  ScenarioEvidence,
 } from '../model/test-model.js';
+import { evidenceAt, fixtureConfidence } from './evidence.js';
 import { emptyVariant, envValue, fixtureCode } from '../analyzer/core/fixture-value.js';
 import { OPAQUE, UNKNOWN } from '../analyzer/core/literal-value.js';
 import { navigationTitle, startActions } from './unit-data-scenarios.js';
@@ -35,7 +37,8 @@ export type ScenarioFactory = (
   title: string,
   overrides: MockBehaviorOverride[],
   actions: UserActionModel[],
-  assertions: TestScenarioModel['assertions']
+  assertions: TestScenarioModel['assertions'],
+  evidence: ScenarioEvidence[]
 ) => TestScenarioModel;
 
 export interface IntegrationDataContext {
@@ -65,6 +68,7 @@ function seenData(binding: HookBindingModel, response: unknown): unknown {
 export interface QuerySuccess {
   resolve: MockBehaviorOverride;
   assertion: AssertionModel;
+  evidence: ScenarioEvidence;
 }
 
 /** Success and empty states of a query whose single request resolves with a fixture. */
@@ -91,6 +95,7 @@ export function addQueryDataScenarios(ctx: IntegrationDataContext, binding: Hook
   const shown = dataAssertions(ctx.view, ctx.props, success, env, { boundValues: passthrough });
   const others = ctx.pendingMountRequests([ref.exportName]);
   const resolve: MockBehaviorOverride = { exportName: ref.exportName, behavior: 'resolve', valueExpression: fixtureCode(response.value) };
+  const dataEvidence = evidenceAt(ctx.view, 'query-request-data', binding, fixtureConfidence(response));
 
   if (shown.length === 0) {
     ctx.skipped.push({
@@ -102,7 +107,7 @@ export function addQueryDataScenarios(ctx: IntegrationDataContext, binding: Hook
     return undefined;
   }
   ctx.scenarios.push(
-    ctx.scenario(`shows the data once ${ref.exportName} resolves`, [...others, resolve], [], shown.map(toAsync))
+    ctx.scenario(`shows the data once ${ref.exportName} resolves`, [...others, resolve], [], shown.map(toAsync), [dataEvidence])
   );
 
   // Empty state: only when the component receives the response unchanged
@@ -116,12 +121,13 @@ export function addQueryDataScenarios(ctx: IntegrationDataContext, binding: Hook
           `shows the empty state when ${ref.exportName} returns no items`,
           [...others, { exportName: ref.exportName, behavior: 'resolve', valueExpression: fixtureCode(empty) }],
           [],
-          emptyOnly.map(toAsync)
+          emptyOnly.map(toAsync),
+          [evidenceAt(ctx.view, 'query-request-empty', binding, fixtureConfidence(response))]
         )
       );
     }
   }
-  return { resolve, assertion: toAsync(shown[0]!) };
+  return { resolve, assertion: toAsync(shown[0]!), evidence: dataEvidence };
 }
 
 /** A mutation's success shown on screen after the form is submitted. */
@@ -157,7 +163,8 @@ export function addMutationDataScenario(
       `shows the result when ${ref.exportName} succeeds`,
       [...ctx.pendingMountRequests([ref.exportName]), { exportName: ref.exportName, behavior: 'resolve', valueExpression: fixtureCode(value) }],
       actions,
-      shown.map(toAsync)
+      shown.map(toAsync),
+      [evidenceAt(ctx.view, 'mutation-request-result', binding, fixtureConfidence(response))]
     )
   );
 }
@@ -222,7 +229,7 @@ export function addNavigationScenarios(
     const tanstack = router.kind === 'tanstack-router';
     const s = ctx.scenario(title, overrides, actions, [
       { kind: tanstack ? 'router-path' : 'location-path', target: nav.targetPath },
-    ]);
+    ], [evidenceAt(ctx.view, 'navigation', nav, nav.afterMutation ? fixtureConfidence(nav.afterMutation.response) : 'high')]);
     if (tanstack) s.renderResult = ['router'];
     ctx.scenarios.push(s);
     observed = true;
@@ -271,7 +278,7 @@ export function addDependentRequestScenarios(ctx: IntegrationDataContext, bindin
       ctx.scenarios.push(
         ctx.scenario(`does not request ${dependentRef.exportName} while ${ref.exportName} is pending`, ctx.pendingMountRequests(), [], [
           { kind: 'not-called', target: dependentRef.exportName },
-        ]),
+        ], [evidenceAt(ctx.view, 'dependent-query', dependent), evidenceAt(ctx.view, 'query-hook', dependency)]),
         ctx.scenario(
           title,
           [
@@ -279,7 +286,8 @@ export function addDependentRequestScenarios(ctx: IntegrationDataContext, bindin
             { exportName: ref.exportName, behavior: 'resolve', valueExpression: fixtureCode(response.value) },
           ],
           [],
-          [{ kind: 'async-called-times', target: dependentRef.exportName, count: 1 }]
+          [{ kind: 'async-called-times', target: dependentRef.exportName, count: 1 }],
+          [evidenceAt(ctx.view, 'dependent-query', dependent), evidenceAt(ctx.view, 'query-request-data', dependency, fixtureConfidence(response))]
         )
       );
     }

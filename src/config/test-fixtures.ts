@@ -27,8 +27,12 @@ export function loadDeclaredFixtures(configPath: string): FixtureLoadResult {
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-  } catch {
-    return { fixtures: {}, diagnostics: [] }; // reported by the testProviders loader
+  } catch (e) {
+    // Intermediate reads only this section, so a broken file must be reported here too
+    return {
+      fixtures: {},
+      diagnostics: [{ code: 'TEST_FIXTURE_CONFIG_INVALID', severity: 'error', message: `ruckus.json is not valid JSON: ${(e as Error).message}` }],
+    };
   }
   if (!raw || typeof raw !== 'object' || !('fixtures' in raw)) return { fixtures: {}, diagnostics: [] };
   return validateDeclaredFixtures((raw as Record<string, unknown>).fixtures);

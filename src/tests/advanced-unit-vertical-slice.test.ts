@@ -258,19 +258,34 @@ export function SettingsPanel() {
     expect(code).toContain(`await user.click(screen.getByRole('button', { name: "Save" }));`);
   });
 
-  it('warns instead of rejecting on complex props, and rejects files without a component', () => {
+  it('never passes a made-up value for a complex prop, and rejects files without a component', () => {
     const ws = createWorkspace();
-    const withComplexProp = write(
+    // A type no sample can be built for (its package is not installed)
+    const required = write(
       ws,
       'src/chart.tsx',
-      `import type { ReactNode } from 'react'
-export function Chart({ legend }: { legend: ReactNode }) {
+      `import type { ChartLegend } from 'chart-lib'
+export function Chart({ legend }: { legend: ChartLegend }) {
   return <h3>Revenue</h3>
 }`
     );
-    const ok = runCreateTest({ componentPath: withComplexProp, mode: 'advanced', dryRun: true });
+    const refused = runCreateTest({ componentPath: required, mode: 'advanced', dryRun: true });
+    expect(refused.exitCode).toBe(1);
+    expect(refused.output).toContain('Prop "legend" is required, and no value of its type (ChartLegend) can be built');
+
+    // Optional: left out of the render, so there is nothing to make up
+    const optional = write(
+      ws,
+      'src/chart-optional.tsx',
+      `import type { ChartLegend } from 'chart-lib'
+export function Chart({ legend }: { legend?: ChartLegend }) {
+  return <h3>Revenue</h3>
+}`
+    );
+    const ok = runCreateTest({ componentPath: optional, mode: 'advanced', dryRun: true });
     expect(ok.exitCode).toBe(0);
-    expect(ok.output).toContain('[UNSUPPORTED_PROP_ADVANCED]');
+    expect(ok.output).not.toContain('UNSUPPORTED_PROP_ADVANCED');
+    expect(ok.generatedCode).toContain('render(<Chart />)');
     expect(ok.generatedCode).toContain(`it('renders Revenue heading'`);
 
     const noComponent = write(ws, 'src/util.tsx', `const helper = () => 1`);

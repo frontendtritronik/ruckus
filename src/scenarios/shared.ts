@@ -1,4 +1,5 @@
-import type { ElementModel } from '../model/component-model.js';
+import type { ComponentModel, ElementModel } from '../model/component-model.js';
+import type { Diagnostic } from '../model/diagnostic.js';
 import type { UserActionModel } from '../model/test-model.js';
 
 /**
@@ -49,4 +50,30 @@ export function sampleInputValue(input: ElementModel, target: string): string {
     default:
       return `Test ${target}`;
   }
+}
+
+/**
+ * Refusals for package components that need a provider the test does not render
+ * (`<Authenticated>` without `<Refine>`). `wraps` are the JSX wrappers the test mounts.
+ */
+export function providerBoundRefusals(
+  component: ComponentModel,
+  type: 'unit' | 'integration',
+  wraps: string[] = []
+): Diagnostic[] {
+  const refusals: Diagnostic[] = [];
+  for (const el of component.providerBoundElements ?? []) {
+    if (type === 'integration' && wraps.some((w) => new RegExp(`<${el.provider}\\b`).test(w))) continue;
+    const where = `${el.file.split(/[\\/]/).pop()}${el.lines ? `:${el.lines.start}` : ''}`;
+    const fix =
+      type === 'unit'
+        ? `a unit test does not render it. Use --type integration with a ruckus.json "testProviders" entry for "${el.source}" whose "wrap" renders <${el.provider}>.`
+        : `and no ruckus.json "testProviders" entry renders it. Declare one for "${el.source}" with a "wrap" such as "<${el.provider} …>{children}</${el.provider}>".`;
+    refusals.push({
+      code: 'PROVIDER_NOT_DECLARED',
+      severity: 'error',
+      message: `<${el.tag}> from "${el.source}" (${where}) only works inside <${el.provider}>, ${fix}`,
+    });
+  }
+  return refusals;
 }
