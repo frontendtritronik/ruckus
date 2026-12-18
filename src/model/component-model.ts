@@ -200,6 +200,16 @@ export interface ProviderBoundElementModel {
   hookChain?: string[];
   /** A project hook reading React Context that throws outside its provider (`useProfile`). */
   throwsOutsideProvider?: boolean;
+  /** The context it reads (`BreadcrumbContext`) and the file that creates it. */
+  contextName?: string;
+  contextFile?: string;
+  /** The exported component that renders `<BreadcrumbContext.Provider>`, when found. */
+  providerComponent?: string;
+  /** Where to import it from: the hook's own import (`@/providers`) when that re-exports it. */
+  providerImport?: string;
+  providerFile?: string;
+  /** It takes required props besides `children`. */
+  providerNeedsProps?: boolean;
 }
 
 /** A hook called by a child component that the target renders (directly or further down). */

@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import ts from 'typescript';
-import type { TestProviderDefinition } from '../config/test-providers.js';
+import { unitDefaultFor, type TestProviderDefinition } from '../config/test-providers.js';
 import type {
   ComponentModel,
   DependencyModel,
@@ -240,7 +240,7 @@ export function analyzeAdvancedComponent(
   const types = () => (pageTypes ??= new TypeFixtures(sourcePath));
   const fromType: HookResultBuilder = (hook, call, usage) =>
     types().hookResult({ file: call.getSourceFile().fileName, start: call.getStart(), end: call.end }, hook.localName, usage);
-  const packageHooks = packageHookImports(imports.unregisteredPackageHooks, importMap);
+  const packageHooks = packageHookImports([...imports.unregisteredPackageHooks, ...imports.declaredPackageHooks], importMap);
   const pageHooks = analyzePageHooks(
     component.node,
     [...imports.unclassifiedHooks, ...imports.wrappingHooks, ...packageHooks],
@@ -469,7 +469,7 @@ function collectDescendants(
         [
           ...childImports.unclassifiedHooks,
           ...childImports.wrappingHooks,
-          ...packageHookImports(childImports.unregisteredPackageHooks, childImportMap),
+          ...packageHookImports([...childImports.unregisteredPackageHooks, ...childImports.declaredPackageHooks], childImportMap),
         ],
         (hook, call, usage) =>
           types().hookResult({ file: call.getSourceFile().fileName, start: call.getStart(), end: call.end }, hook.localName, usage),
@@ -581,6 +581,93 @@ function contextHasDefault(expr: ts.Expression, sf: ts.SourceFile, file: string)
 }
 
 /**
+ * The context a hook reads without a default (`useContext(BreadcrumbContext)`), and the
+ * exported component that renders `<BreadcrumbContext.Provider>`: looked for in the file that
+ * creates the context, the hook's file, and the files next to the context's file.
+ */
+function findContextProvider(
+  body: ts.Node,
+  sf: ts.SourceFile,
+  file: string
+): { name: string; file: string; provider?: { name: string; file: string; needsProps: boolean } } | undefined {
+  let arg: ts.Identifier | undefined;
+  const walk = (node: ts.Node): void => {
+    if (arg) return;
+    if (ts.isCallExpression(node) && /^(React\.)?(useContext|use)$/.test(node.expression.getText())) {
+      const a = node.arguments[0];
+      if (a && ts.isIdentifier(a) && !contextHasDefault(a, sf, file)) arg = a;
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(body);
+  if (!arg) return undefined;
+
+  const imported = collectImportMap(sf).get(arg.text);
+  const contextFile = imported ? resolveLocalModule(imported.source, file) : file;
+  const contextName = imported ? imported.importedName : arg.text;
+  if (!contextFile) return { name: contextName, file };
+
+  const dir = path.dirname(contextFile);
+  let siblings: string[] = [];
+  try {
+    siblings = ts.sys.readDirectory(dir, ['.tsx', '.ts'], undefined, undefined, 1).filter((f) => !/\.(d|test|spec)\.tsx?$/.test(f)).slice(0, 30);
+  } catch {
+    siblings = [];
+  }
+  const candidates = [...new Set([contextFile, file, ...siblings.map((f) => path.resolve(f))])];
+  for (const candidate of candidates) {
+    const csf = parseModule(candidate);
+    if (!csf) continue;
+    // the name the context has in this file
+    const locals = new Set<string>();
+    if (path.resolve(candidate) === path.resolve(contextFile)) locals.add(contextName);
+    for (const [local, imp] of collectImportMap(csf)) {
+      if (imp.importedName === contextName && resolveLocalModule(imp.source, candidate) === contextFile) locals.add(local);
+    }
+    if (locals.size === 0) continue;
+    for (const stmt of csf.statements) {
+      const exported = ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+      if (!exported) continue;
+      const decls: Array<{ name: string; node: ts.Node }> = [];
+      if (ts.isFunctionDeclaration(stmt) && stmt.name) decls.push({ name: stmt.name.text, node: stmt });
+      if (ts.isVariableStatement(stmt)) {
+        for (const d of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.initializer) decls.push({ name: d.name.text, node: d.initializer });
+        }
+      }
+      for (const { name, node } of decls) {
+        if (!/^[A-Z]/.test(name)) continue;
+        let renders = false;
+        const find = (n: ts.Node): void => {
+          if (renders) return;
+          if ((ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) && [...locals].some((l) => n.tagName.getText() === `${l}.Provider`)) {
+            renders = true;
+            return;
+          }
+          ts.forEachChild(n, find);
+        };
+        find(node);
+        if (renders) return { name: contextName, file: contextFile, provider: { name, file: candidate, needsProps: providerNeedsProps(node) } };
+      }
+    }
+  }
+  return { name: contextName, file: contextFile };
+}
+
+/** A provider component whose props type requires more than `children` (`value`, `client`). */
+function providerNeedsProps(node: ts.Node): boolean {
+  const fn = ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) ? node : undefined;
+  const param = fn?.parameters[0];
+  // `React.FC<{ children: ReactNode }>`: the props are in the variable's type
+  const declType = ts.isVariableDeclaration(node.parent) ? node.parent.type : undefined;
+  const typeNode = param?.type ?? (declType && ts.isTypeReferenceNode(declType) ? declType.typeArguments?.[0] : undefined);
+  if (!typeNode || !ts.isTypeLiteralNode(typeNode)) return false;
+  return typeNode.members.some(
+    (m) => ts.isPropertySignature(m) && !m.questionToken && m.name.getText() !== 'children'
+  );
+}
+
+/**
  * Package hooks reached through the project hooks `root` calls (`useLoginPage()` →
  * `useGo()` → `useNavigate()`), which integration tests run for real: a router or query
  * client they need, and hooks that only work inside a provider (`useLogin` → `<Refine>`).
@@ -611,7 +698,7 @@ function hookChainRequirements(
     const { source, importedName } = imported;
     if (chain.length === 0) return visitProjectHook(call, imported, scopeFile, chain); // the component's own calls are classified already
     // a declared ruckus.json entry provides for it
-    const entry = matchTestProvider(source, scopeFile, testProviders);
+    const entry = matchTestProvider(source, scopeFile, testProviders, importedName);
     if (entry && (!entry.hooks || entry.hooks.includes(importedName))) {
       if (!requirements.some((r) => r.customProvider === entry)) {
         requirements.push({ kind: 'custom', sourcePackage: entry.module, hooksUsed: [importedName], customProvider: entry });
@@ -648,14 +735,27 @@ function hookChainRequirements(
     // `const ctx = useContext(ProfileContext); if (!ctx) throw …`: needs its provider above
     if (chain.length > 0 && readsContextAndThrows(found.body, found.sf, found.file)) {
       if (!bound.some((b) => b.tag === imported.importedName)) {
+        const ctx = findContextProvider(found.body, found.sf, found.file);
+        // the provider through the hook's own import (`@/providers` re-exports it), if it does
+        const viaSource =
+          ctx?.provider && findExportedFollowingReexports(moduleFile, ctx.provider.name) ? imported.source : undefined;
         bound.push({
           tag: imported.importedName,
           source: imported.source,
-          provider: 'its React Context provider',
+          provider: ctx?.provider?.name ?? 'its React Context provider',
           file: scopeFile,
           lines: linesOf(call),
           hookChain: chain,
           throwsOutsideProvider: true,
+          ...(ctx ? { contextName: ctx.name, contextFile: ctx.file } : {}),
+          ...(ctx?.provider
+            ? {
+                providerComponent: ctx.provider.name,
+                providerFile: ctx.provider.file,
+                ...(viaSource ? { providerImport: viaSource } : {}),
+                ...(ctx.provider.needsProps ? { providerNeedsProps: true } : {}),
+              }
+            : {}),
         });
       }
       return;
@@ -750,8 +850,11 @@ function analyzeAdvancedImports(
   unclassifiedHooks: PageHookImport[];
   wrappingHooks: PageHookImport[];
   unregisteredPackageHooks: Array<{ source: string; hooks: string[] }>;
+  /** Package hooks a ruckus.json entry covers without a `unitDefault`: unit tests build their value from the type. */
+  declaredPackageHooks: Array<{ source: string; hooks: string[] }>;
 } {
   const unregisteredPackageHooks: Array<{ source: string; hooks: string[] }> = [];
+  const declaredPackageHooks: Array<{ source: string; hooks: string[] }> = [];
   const dependencies: DependencyModel[] = [];
   const providers: string[] = [];
   const providerRequirements: ProviderRequirementModel[] = [];
@@ -788,7 +891,7 @@ function analyzeAdvancedImports(
     if (stmt.importClause?.isTypeOnly) continue;
 
     const source = stmt.moduleSpecifier.text;
-    const specifiers = runtimeSpecifiers(stmt);
+    let specifiers = runtimeSpecifiers(stmt);
     if (stmt.importClause && specifiers.length === 0) continue;
 
     if (source === 'react') {
@@ -800,28 +903,43 @@ function analyzeAdvancedImports(
     }
 
     // Declared providers win over built-in handling: the developer said how to provide them.
-    const customProvider = matchTestProvider(source, sourceFile.fileName, testProviders);
-    if (customProvider) {
-      const covered = specifiers.filter((spec) => {
-        const importedName = importMap.get(spec)?.importedName ?? spec;
-        if (!/^use[A-Z0-9]/.test(importedName)) return false;
-        return !customProvider.hooks || customProvider.hooks.includes(importedName);
-      });
-      dependencies.push({
-        source,
-        specifiers,
-        supportedInBasic: false,
-        local: Boolean(resolveLocalModule(source, sourceFile.fileName)) || undefined,
-      });
-      if (!providers.includes(source)) providers.push(source);
-      providerRequirements.push({
-        kind: 'custom',
-        sourcePackage: source,
-        hooksUsed: covered,
-        customProvider,
-      });
-      for (const hook of covered) hookSourceMap.set(hook, { source, kind: 'custom', customProvider });
-      continue;
+    const entries = matchTestProviders(source, sourceFile.fileName, testProviders);
+    if (entries.length > 0) {
+      const nameOf = (spec: string) => importMap.get(spec)?.importedName ?? spec;
+      const hookSpecs = specifiers.filter((spec) => /^use[A-Z0-9]/.test(nameOf(spec)));
+      // each hook goes to the first entry that covers it (`"hooks"`, or every hook)
+      const byEntry = new Map<TestProviderDefinition, string[]>();
+      for (const spec of hookSpecs) {
+        const entry = entries.find((e) => !e.hooks || e.hooks.includes(nameOf(spec)));
+        if (entry) byEntry.set(entry, [...(byEntry.get(entry) ?? []), spec]);
+      }
+      const covered = [...byEntry.values()].flat();
+      for (const [customProvider, hooks] of byEntry) {
+        if (!providers.includes(source)) providers.push(source);
+        providerRequirements.push({ kind: 'custom', sourcePackage: source, hooksUsed: hooks, customProvider });
+        for (const hook of hooks) hookSourceMap.set(hook, { source, kind: 'custom', customProvider });
+        // No unitDefault (the entry's `wrap` is for integration): unit tests keep building
+        // each hook's value from its type, as without the entry
+        const untyped = hooks.filter((spec) => !unitDefaultFor(customProvider, nameOf(spec)));
+        if (untyped.length > 0) declaredPackageHooks.push({ source, hooks: untyped });
+      }
+      // `"hooks": ["useBreadcrumbLabel"]`: the module's other hooks (`useProfile`) are handled
+      // as without the entry
+      const uncovered = hookSpecs.filter((spec) => !covered.includes(spec));
+      if (uncovered.length === 0 || entries.every((e) => !e.hooks)) {
+        dependencies.push({
+          source,
+          specifiers,
+          supportedInBasic: false,
+          local: Boolean(resolveLocalModule(source, sourceFile.fileName)) || undefined,
+        });
+        if (!providers.includes(source)) providers.push(source);
+        if (byEntry.size === 0) {
+          providerRequirements.push({ kind: 'custom', sourcePackage: source, hooksUsed: [], customProvider: entries[0] });
+        }
+        continue;
+      }
+      specifiers = specifiers.filter((spec) => !covered.includes(spec));
     }
 
     if (source === FORM_PACKAGE) {
@@ -915,6 +1033,7 @@ function analyzeAdvancedImports(
     unclassifiedHooks,
     wrappingHooks,
     unregisteredPackageHooks,
+    declaredPackageHooks,
   };
 }
 
@@ -928,14 +1047,25 @@ const providerFileCache = new Map<string, string | null>();
 function matchTestProvider(
   source: string,
   componentFile: string,
-  testProviders: TestProviderDefinition[]
+  testProviders: TestProviderDefinition[],
+  hook?: string
 ): TestProviderDefinition | undefined {
-  const exact = testProviders.find((p) => p.module === source);
-  if (exact || testProviders.length === 0) return exact;
+  const entries = matchTestProviders(source, componentFile, testProviders);
+  return hook ? entries.find((e) => !e.hooks || e.hooks.includes(hook)) : entries[0];
+}
+
+/** Every entry for the module: one module can have several, each for its own `hooks`. */
+function matchTestProviders(
+  source: string,
+  componentFile: string,
+  testProviders: TestProviderDefinition[]
+): TestProviderDefinition[] {
+  const exact = testProviders.filter((p) => p.module === source);
+  if (exact.length > 0 || testProviders.length === 0) return exact;
 
   const importedFile = resolveLocalModule(source, componentFile);
-  if (!importedFile) return undefined;
-  return testProviders.find((p) => {
+  if (!importedFile) return [];
+  return testProviders.filter((p) => {
     const key = `${p.configDir}\0${p.module}`;
     if (!providerFileCache.has(key)) {
       providerFileCache.set(

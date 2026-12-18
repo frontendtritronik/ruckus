@@ -74,6 +74,8 @@ export function planAdvancedScenarios(
     if (req.kind !== 'custom' || !req.customProvider) continue;
     for (const hook of req.hooksUsed) {
       const declared = unitDefaultFor(req.customProvider, hook);
+      // no unitDefault, but a value built from the hook's type: mocked as a page hook below
+      if (!declared && pageHooks.some((b) => b.hookName === hook && b.source === req.sourcePackage)) continue;
       if (!declared) {
         diagnostics.push({
           code: 'TEST_PROVIDER_NO_UNIT_DEFAULT',

@@ -295,7 +295,7 @@ Many pages get everything from one project hook, e.g. `const { theme, loading, g
 - **Integration:** the hook runs for real, so the generator follows it, and the project hooks it calls, up to 6 levels deep and through re-exports (`export { useRoleForm } from './useRoleForm'`). This covers the target's page hooks and its children's. What it finds:
   - a router hook (`useGo()` → `useNavigate()`) mounts the router; a TanStack Query hook mounts the query client;
   - a package hook that needs a provider (`useLoginPage()` → `useLogin()` from `@refinedev/core`, see [Components that are refused](#components-that-are-refused)) refuses the file with `PROVIDER_NOT_DECLARED`, unless a `testProviders` entry's `wrap` renders that provider;
-  - a project hook that reads a React Context and throws without its provider (`useContext(ProfileContext)` with `createContext(undefined)` and `if (!ctx) throw …`) refuses the file with `PROVIDER_NOT_DECLARED`, unless a `testProviders` entry covers the hook's module. A context created with a default value (`createContext(initialState)`) never throws, so it is not refused.
+  - a project hook that reads a React Context and throws without its provider (`useContext(ProfileContext)` with `createContext(undefined)` and `if (!ctx) throw …`) refuses the file with `PROVIDER_NOT_DECLARED`, unless a `testProviders` entry covers that hook. The message names the provider component (the exported component that renders `<ProfileContext.Provider>`, found next to the context) and prints the entry to add. If the provider takes required props besides `children`, the printed `wrap` has `…` for you to fill in. A context created with a default value (`createContext(initialState)`) never throws, so it is not refused.
   - The message names the chain, e.g. `useUserSettingPage() → useProfile() (useUserSettingPage.ts:39) throws outside its React Context provider, and no ruckus.json "testProviders" entry covers "@/providers".` `--type unit` is not affected: it mocks the page hook, so nothing behind it runs.
 
 #### Child components
@@ -439,12 +439,12 @@ Any provider the generator doesn't know can be declared in the `testProviders` s
 |---|---|---|---|
 | `module` | yes | string | Where the provider's hooks are imported from. It can be a package (`@replit/some-sdk`), a tsconfig alias (`@/auth/auth-context`), or a path relative to `ruckus.json` (`./src/auth/auth-context`). For project files, the entry matches however the component spells the import (relative path or alias). |
 | `name` | no | string | Label used in messages and generated comments. Defaults to `module`. It must be unique. |
-| `hooks` | no | string[] | The hooks that need this provider. If omitted, the entry covers every `use*` import from `module`. Hooks from `module` that are not listed are left alone. |
+| `hooks` | no | string[] | The hooks that need this provider. If omitted, the entry covers every `use*` import from `module`. Hooks from `module` that are not listed are handled as if the entry were not there. Several entries can share a `module`, each with its own `hooks` (see the barrel example below). |
 | `imports` | no | `{ from, named?, default? }[]` | Imports the generated integration test needs for `setup`, `wrap` and `reset`. Each import needs `named` and/or `default`. Relative `from` paths are resolved from `ruckus.json` and rewritten for the test file's location. |
 | `setup` | no | string or string[] | Statements run inside `renderWithProviders()` before rendering, so they run again for every test. Use them to create a fresh client or store. Variables they declare can be used in `wrap`. |
 | `wrap` | no | string (JSX) | The provider JSX. `{children}` must appear exactly once and marks where the component goes. If omitted, nothing wraps the component (for hooks that only need `setup`, or none at all). |
 | `reset` | no | string or string[] | Statements added to `beforeEach`, to clear shared module-level state between tests. |
-| `unitDefault` | no | string, or `{ [hook]: string }` | The value the mocked hooks return in unit tests. Give one expression for all hooks, or one per hook. If omitted, the hooks return `{}` and a `TEST_PROVIDER_NO_UNIT_DEFAULT` warning is printed. |
+| `unitDefault` | no | string, or `{ [hook]: string }` | The value the mocked hooks return in unit tests. Give one expression for all hooks, or one per hook. If omitted, a package's hooks get a value built from their TypeScript type, as without the entry. Other hooks (your own modules), or a hook whose type gives no safe value, return `{}`, and a `TEST_PROVIDER_NO_UNIT_DEFAULT` warning is printed. |
 
 **When an entry applies**
 - Only `--mode advanced` reads `testProviders`; Basic and Intermediate ignore it.
@@ -465,12 +465,12 @@ Any provider the generator doesn't know can be declared in the `testProviders` s
       return render(<QueryClientProvider client={queryClient}>{wrapped}</QueryClientProvider>);
     }
     ```
-- **`--type unit`:** the listed hooks are mocked with `vi.mock(module)` and return `unitDefault`. The provider itself is not rendered.
+- **`--type unit`:** the listed hooks are mocked with `vi.mock(module)` and return `unitDefault`; without one, see the `unitDefault` row above. The provider itself is not rendered.
 - **`--mode basic` / `intermediate`:** the section is ignored.
 - **Built-in packages:** declared entries take precedence. For example, an entry for `react-i18next` with a real `I18nextProvider` replaces the built-in i18n mock.
 
 **Example: Refine and other packages whose components need a provider**
-Components such as Refine's `<Authenticated>` throw unless `<Refine>` is rendered above them, so the generator refuses them with `PROVIDER_NOT_DECLARED` (see [Components that are refused](#components-that-are-refused)). An entry whose `wrap` renders the provider makes `--type integration` work:
+Components such as Refine's `<Authenticated>`, and hooks such as `useLogin` called by your page hooks, throw unless `<Refine>` is rendered above them, so integration refuses them with `PROVIDER_NOT_DECLARED` (see [Components that are refused](#components-that-are-refused)). An entry whose `wrap` renders the provider makes `--type integration` work. This one mirrors an app that mounts `<Refine dataProvider authProvider routerProvider>` in `App.tsx`:
 
 ```json
 {
@@ -480,15 +480,20 @@ Components such as Refine's `<Authenticated>` throw unless `<Refine>` is rendere
       "module": "@refinedev/core",
       "imports": [
         { "from": "@refinedev/core", "named": ["Refine"] },
-        { "from": "./src/test/refine-test-providers", "named": ["testDataProvider", "testAuthProvider"] }
+        { "from": "@refinedev/react-router", "default": "routerBindings" },
+        { "from": "@/providers/authProvider", "named": ["authProvider"] },
+        { "from": "@/providers/dataProvider", "named": ["dataProvider"] }
       ],
-      "wrap": "<Refine dataProvider={testDataProvider} authProvider={testAuthProvider}>{children}</Refine>"
+      "wrap": "<Refine dataProvider={dataProvider('http://localhost')} authProvider={authProvider} routerProvider={routerBindings}>{children}</Refine>"
     }
   ]
 }
 ```
 
-- The file in `imports` is yours to write: a data provider and auth provider that return fixed data, kept in a test-only file.
+- Use your app's own providers, as `App.tsx` passes them. Rendering makes no requests; the URL only has to be a string.
+- `routerBindings` uses the test's `<MemoryRouter>`, which sits outside declared providers.
+- Without `unitDefault`, unit tests keep mocking Refine hooks (`useLogout`, `useBreadcrumb`, …) with values built from their types, as without the entry.
+- Instead of your real providers, `imports` can point to a test-only file of your own with a data provider and auth provider that return fixed data.
 - Any entry whose `wrap` renders `<Refine` is mounted for these components, whichever module it is declared for. One entry covers `@refinedev/core`, `@refinedev/react-router` and the other `@refinedev/*` packages.
 - `--type unit` still refuses these components, because unit tests do not render providers.
 
@@ -508,6 +513,40 @@ Without an entry, `--type integration` refuses this kind of component with `INTE
   ]
 }
 ```
+
+**Example: several contexts behind one barrel (`@/providers`)**
+When a page hook calls a Context hook that throws without its provider, integration refuses it and prints the entry to add:
+
+```
+- useRoleForm() → useBreadcrumbLabel() (useRoleForm.ts:40) needs <BreadcrumbProvider> above it: useBreadcrumbLabel() reads BreadcrumbContext (created without a default value in breadcrumbContext.ts) and throws without it. No ruckus.json "testProviders" entry covers "@/providers". Add this entry to "testProviders": {"name":"BreadcrumbProvider","module":"@/providers","hooks":["useBreadcrumbLabel"],…}
+```
+
+When one module re-exports several contexts, give each provider its own entry, with `hooks` naming the hooks it serves:
+
+```json
+{
+  "testProviders": [
+    {
+      "name": "breadcrumb",
+      "module": "@/providers",
+      "hooks": ["useBreadcrumbLabel"],
+      "imports": [{ "from": "@/providers", "named": ["BreadcrumbProvider"] }],
+      "wrap": "<BreadcrumbProvider>{children}</BreadcrumbProvider>"
+    },
+    {
+      "name": "profile",
+      "module": "@/providers",
+      "hooks": ["useProfile"],
+      "imports": [{ "from": "@/providers", "named": ["ProfileProvider"] }],
+      "wrap": "<ProfileProvider>{children}</ProfileProvider>"
+    }
+  ]
+}
+```
+
+- Each hook uses the first entry whose `hooks` lists it. Integration mounts only the providers the component's hooks need.
+- Without `hooks`, one entry would claim every hook from `@/providers`, including ones it does not provide.
+- Unit tests are unchanged: without `unitDefault`, each hook is mocked with a value built from its return type.
 
 **Validation**
 - `ruckus.json` is read from the directory where `ruckus` runs. A file that is not valid JSON stops `--mode intermediate` and `--mode advanced`.

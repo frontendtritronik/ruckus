@@ -37,8 +37,11 @@ const STUBS: Array<{ api: string; statement: string; packages?: RegExp; packages
   },
 ];
 
-/** Project files the component renders, followed through local imports (bounded). */
-const MAX_FILES = 40;
+/**
+ * Project files the component renders, followed through local imports (bounded). Barrels
+ * (`@/components`) re-export many files before the ones a page renders.
+ */
+const MAX_FILES = 200;
 
 /**
  * Stubs for the browser APIs the component's files construct (`new ResizeObserver`) or whose

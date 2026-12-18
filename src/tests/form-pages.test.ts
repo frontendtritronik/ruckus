@@ -313,7 +313,7 @@ export const useTheme = () => {
     const res = generate(profiled, 'integration');
     expect(res.exitCode).toBe(1);
     expect(res.output).toContain(
-      'usePage() → useProfile() (usePage.ts:3) throws outside its React Context provider, and no ruckus.json "testProviders" entry covers "@/providers/profile".'
+      'usePage() → useProfile() (usePage.ts:3) reads ProfileContext (created without a default value in profile.tsx) and throws outside its provider. No exported component that renders <ProfileContext.Provider> was found next to it'
     );
   });
 
@@ -415,5 +415,202 @@ describe('fixtures for a method of an exported object', () => {
     const loaded = loadDeclaredFixtures(config);
     expect(loaded.fixtures['authProvider.forgotPassword']).toEqual({ success: true });
     expect(loaded.diagnostics.map((d) => d.message)).toEqual(['fixtures: "a.b.c" is not a function or hook name.']);
+  });
+});
+
+describe('a testProviders entry for a package, without unitDefault (unit)', () => {
+  function writeLogout(ws: string): string {
+    write(ws, 'node_modules/fake-auth/package.json', JSON.stringify({ name: 'fake-auth', version: '1.0.0', types: 'index.d.ts' }));
+    write(
+      ws,
+      'node_modules/fake-auth/index.d.ts',
+      `export declare function useLogout(): { mutate: () => void; isPending: boolean };
+export declare function useCrumbs(): { breadcrumbs: { label: string }[] };
+export declare function AuthProvider(props: { children?: unknown }): unknown;`
+    );
+    return write(
+      ws,
+      'src/header.tsx',
+      `import { useCrumbs, useLogout } from 'fake-auth'
+export function Header() {
+  const { mutate: logout } = useLogout()
+  const { breadcrumbs } = useCrumbs()
+  return <div><h3>Session</h3>{breadcrumbs.map((b) => <p key={b.label}>{b.label}</p>)}<button onClick={() => logout()}>Log out</button></div>
+}`
+    );
+  }
+  const entry = (extra: Record<string, unknown> = {}) => ({
+    testProviders: [
+      { module: 'fake-auth', imports: [{ from: 'fake-auth', named: ['AuthProvider'] }], wrap: '<AuthProvider>{children}</AuthProvider>', ...extra },
+    ],
+  });
+
+  it('keeps building the mocks from the hook types; the entry only adds the integration wrap', () => {
+    const ws = createWorkspace();
+    const file = writeLogout(ws);
+    write(ws, 'ruckus.json', JSON.stringify(entry()));
+    const res = runCreateTest({ componentPath: file, mode: 'advanced', type: 'unit', dryRun: true, configPath: path.join(ws, 'ruckus.json') });
+    expect(res.exitCode, res.output).toBe(0);
+    const out = res.generatedCode!;
+    expect(out).toContain(`...(await importOriginal<typeof import('fake-auth')>()),`);
+    expect(out).toContain('useLogout: vi.fn(() => ({ mutate: vi.fn() })),');
+    expect(out).toContain('useCrumbs: vi.fn(() => ({ breadcrumbs: [{ label: "Test label" }] })),');
+    expect(res.output).not.toContain('TEST_PROVIDER_NO_UNIT_DEFAULT');
+
+    const integration = runCreateTest({ componentPath: file, mode: 'advanced', type: 'integration', dryRun: true, configPath: path.join(ws, 'ruckus.json') });
+    expect(integration.generatedCode ?? integration.output).toContain('<AuthProvider>');
+  });
+
+  it('a declared unitDefault still wins', () => {
+    const ws = createWorkspace();
+    const file = writeLogout(ws);
+    write(ws, 'ruckus.json', JSON.stringify(entry({ unitDefault: { useLogout: '{ mutate: vi.fn(), isPending: false }' } })));
+    const out = runCreateTest({ componentPath: file, mode: 'advanced', type: 'unit', dryRun: true, configPath: path.join(ws, 'ruckus.json') }).generatedCode!;
+    expect(out).toContain('useLogout: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),');
+    expect(out).toContain('useCrumbs: vi.fn(() => ({ breadcrumbs: [{ label: "Test label" }] })),');
+  });
+});
+
+describe('Context providers in a barrel module (cakra\'s "@/providers")', () => {
+  /** `@/providers` re-exports a breadcrumb and a profile context, each in its own folder. */
+  function writeProviders(ws: string): void {
+    write(ws, 'src/providers/index.ts', `export * from './breadcrumb'\nexport * from './profile'`);
+    write(ws, 'src/providers/breadcrumb/index.ts', `export * from './context'\nexport * from './provider'\nexport * from './useBreadcrumbLabel'`);
+    write(
+      ws,
+      'src/providers/breadcrumb/context.ts',
+      `import { createContext } from 'react'
+export interface BreadcrumbContextType { customLabels: Record<string, string>; setCustomLabel: (key: string, label: string) => void }
+export const BreadcrumbContext = createContext<BreadcrumbContextType | undefined>(undefined)`
+    );
+    write(
+      ws,
+      'src/providers/breadcrumb/provider.tsx',
+      `import React, { useState } from 'react'
+import { BreadcrumbContext } from './context'
+export const BreadcrumbProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [customLabels, setLabels] = useState<Record<string, string>>({})
+  return <BreadcrumbContext.Provider value={{ customLabels, setCustomLabel: (k, l) => setLabels((p) => ({ ...p, [k]: l })) }}>{children}</BreadcrumbContext.Provider>
+}`
+    );
+    write(
+      ws,
+      'src/providers/breadcrumb/useBreadcrumbLabel.ts',
+      `import { useContext } from 'react'
+import { BreadcrumbContext, type BreadcrumbContextType } from './context'
+export const useBreadcrumbLabel = (): BreadcrumbContextType => {
+  const context = useContext(BreadcrumbContext)
+  if (!context) throw new Error('useBreadcrumbLabel must be used within a BreadcrumbProvider')
+  return context
+}`
+    );
+    write(
+      ws,
+      'src/providers/profile/index.tsx',
+      `import { createContext, useContext, type ReactNode } from 'react'
+const ProfileContext = createContext<{ name: string } | undefined>(undefined)
+export function ProfileProvider({ children, name }: { children: ReactNode; name: string }) {
+  return <ProfileContext.Provider value={{ name }}>{children}</ProfileContext.Provider>
+}
+export const useProfile = (): { name: string } => {
+  const ctx = useContext(ProfileContext)
+  if (!ctx) throw new Error('useProfile must be used within a ProfileProvider')
+  return ctx
+}`
+    );
+  }
+  function writeFormPage(ws: string): string {
+    write(
+      ws,
+      'src/page/useRoleForm.ts',
+      `import { useEffect } from 'react'
+import { useBreadcrumbLabel } from '@/providers'
+export const useRoleForm = () => {
+  const { setCustomLabel } = useBreadcrumbLabel()
+  useEffect(() => setCustomLabel('role', 'Role'), [setCustomLabel])
+  return { label: 'Role' }
+}`
+    );
+    return write(
+      ws,
+      'src/page/RoleFormPage.tsx',
+      `import { useRoleForm } from './useRoleForm'
+export const RoleFormPage = () => {
+  const { label } = useRoleForm()
+  return <div><h1>Role form</h1><p>{label}</p></div>
+}`
+    );
+  }
+  const breadcrumbEntry = {
+    name: 'BreadcrumbProvider',
+    module: '@/providers',
+    hooks: ['useBreadcrumbLabel'],
+    imports: [{ from: '@/providers', named: ['BreadcrumbProvider'] }],
+    wrap: '<BreadcrumbProvider>{children}</BreadcrumbProvider>',
+  };
+  const run = (ws: string, file: string, type: 'unit' | 'integration') =>
+    runCreateTest({ componentPath: file, mode: 'advanced', type, dryRun: true, configPath: path.join(ws, 'ruckus.json') });
+
+  it('names the provider a page hook needs and prints the entry to add', () => {
+    const ws = createWorkspace();
+    writeProviders(ws);
+    const file = writeFormPage(ws);
+    const res = run(ws, file, 'integration');
+    expect(res.exitCode).toBe(1);
+    expect(res.output).toContain(
+      'useRoleForm() → useBreadcrumbLabel() (useRoleForm.ts:4) needs <BreadcrumbProvider> above it: useBreadcrumbLabel() reads BreadcrumbContext (created without a default value in context.ts) and throws without it.'
+    );
+    expect(res.output).toContain(`Add this entry to "testProviders": ${JSON.stringify(breadcrumbEntry)} Or use --type unit, which mocks useRoleForm().`);
+  });
+
+  it('the printed entry makes integration work', () => {
+    const ws = createWorkspace();
+    writeProviders(ws);
+    const file = writeFormPage(ws);
+    write(ws, 'ruckus.json', JSON.stringify({ testProviders: [breadcrumbEntry] }));
+    const res = run(ws, file, 'integration');
+    expect(res.exitCode, res.output).toBe(0);
+    expect(res.generatedCode).toContain(`import { BreadcrumbProvider } from '@/providers';`);
+    expect(res.generatedCode).toContain('<BreadcrumbProvider>');
+  });
+
+  it('says which props a provider needs', () => {
+    const ws = createWorkspace();
+    writeProviders(ws);
+    write(ws, 'src/page/useSettings.ts', `import { useProfile } from '@/providers'\nexport const useSettings = () => {\n  const { name } = useProfile()\n  return { label: name }\n}`);
+    const file = write(ws, 'src/page/Settings.tsx', `import { useSettings } from './useSettings'\nexport const Settings = () => {\n  const { label } = useSettings()\n  return <h1>{label}</h1>\n}`);
+    const res = run(ws, file, 'integration');
+    expect(res.output).toContain('needs <ProfileProvider> above it');
+    expect(res.output).toContain('and replace "…" with the props <ProfileProvider> requires');
+    expect(res.output).toContain('"wrap":"<ProfileProvider …>{children}</ProfileProvider>"');
+  });
+
+  it('an entry with "hooks" leaves the module\'s other hooks as without it, and two entries can share a module', () => {
+    const ws = createWorkspace();
+    writeProviders(ws);
+    const file = write(
+      ws,
+      'src/page/Header.tsx',
+      `import { useBreadcrumbLabel, useProfile } from '@/providers'
+export const Header = () => {
+  const { customLabels } = useBreadcrumbLabel()
+  const { name } = useProfile()
+  return <header><h2>Account</h2><span>{name}</span><span>{Object.keys(customLabels).length}</span></header>
+}`
+    );
+    write(ws, 'ruckus.json', JSON.stringify({ testProviders: [breadcrumbEntry] }));
+    const unit = run(ws, file, 'unit');
+    expect(unit.exitCode, unit.output).toBe(0);
+    // both mocked, each with a value built from its type (no unitDefault)
+    expect(unit.generatedCode).toContain('useBreadcrumbLabel: vi.fn(() => ({ customLabels: {} })),');
+    expect(unit.generatedCode).toMatch(/useProfile: vi\.fn\(\(\) => \(\{ name: "[^"]+" \}\)\),/);
+    expect(unit.output).not.toContain('TEST_PROVIDER_NO_UNIT_DEFAULT');
+
+    const profileEntry = { ...breadcrumbEntry, name: 'ProfileProvider', hooks: ['useProfile'], imports: [{ from: '@/providers', named: ['ProfileProvider'] }], wrap: '<ProfileProvider name="Ada">{children}</ProfileProvider>' };
+    write(ws, 'ruckus.json', JSON.stringify({ testProviders: [breadcrumbEntry, profileEntry] }));
+    const integration = run(ws, file, 'integration');
+    expect(integration.exitCode, integration.output).toBe(0);
+    expect(integration.generatedCode).toContain('<BreadcrumbProvider>');
+    expect(integration.generatedCode).toContain('<ProfileProvider name="Ada">');
   });
 });
