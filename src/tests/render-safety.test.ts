@@ -225,6 +225,48 @@ export function FitText({ text }: { text: string }) {
     expect(code(ws, none)).not.toContain('ResizeObserver');
   });
 
+  it('reports a computed transform of "none" for a vaul drawer, as a browser does', () => {
+    const ws = createWorkspace();
+    write(ws, 'src/ui/drawer.tsx', `import { Drawer as D } from 'vaul'\nexport const Drawer = D.Root\nexport const DrawerContent = D.Content`);
+    const componentPath = write(
+      ws,
+      'src/filter-drawer.tsx',
+      `import { Drawer, DrawerContent } from './ui/drawer'
+export function FilterDrawer({ onApply }: { onApply: () => void }) {
+  return <Drawer open><DrawerContent><h3>Filters</h3><button onClick={onApply}>Apply Filters</button></DrawerContent></Drawer>
+}`
+    );
+    const out = code(ws, componentPath);
+    expect(out).toContain(
+      "if (!(window.getComputedStyle as any).ruckusTransform) { const computed = window.getComputedStyle; window.getComputedStyle = Object.assign((el: Element, pseudo?: string | null) => { const style = computed.call(window, el, pseudo); if (!style.transform) Object.defineProperty(style, 'transform', { value: 'none', configurable: true }); return style; }, { ruckusTransform: true }) as unknown as typeof window.getComputedStyle; } // jsdom has no computed transform"
+    );
+    // vaul also measures with ResizeObserver
+    expect(out).toContain('// jsdom has no ResizeObserver');
+    const plain = write(ws, 'src/plain.tsx', `export function Plain() { return <h3>Plain</h3> }`);
+    expect(code(ws, plain)).not.toContain('getComputedStyle');
+  });
+
+  it('intermediate, which does not follow aliases, adds it for an import of a module named "drawer"', () => {
+    const ws = createWorkspace();
+    write(ws, 'package.json', JSON.stringify({ name: 'app', dependencies: { react: '19.0.0', vaul: '1.1.2' } }));
+    write(ws, 'src/components/ui/drawer.tsx', `import { Drawer as D } from 'vaul'\nexport const Drawer = D.Root`);
+    const componentPath = write(
+      ws,
+      'src/filter-drawer.tsx',
+      `import { Drawer } from '@/components/ui/drawer'
+export function FilterDrawer({ onApply }: { onApply: () => void }) {
+  return <div><h3>Filters</h3><Drawer /><button onClick={onApply}>Apply Filters</button></div>
+}`
+    );
+    expect(code(ws, componentPath, 'intermediate')).toContain('// jsdom has no computed transform');
+    const other = write(
+      ws,
+      'src/panel.tsx',
+      `import { Card } from '@/components/ui/card'\nexport function Panel() { return <div><h3>Panel</h3><Card /></div> }`
+    );
+    expect(code(ws, other, 'intermediate')).not.toContain('getComputedStyle');
+  });
+
   it('router components get a MemoryRouter; router hooks rest at "/"', () => {
     const ws = createWorkspace();
     const componentPath = write(

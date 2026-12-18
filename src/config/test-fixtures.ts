@@ -20,7 +20,8 @@ export interface FixtureLoadResult {
   diagnostics: Diagnostic[];
 }
 
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+/** `fetchUsers`, `useProfile`, or a method of an exported object: `authProvider.forgotPassword`. */
+const IDENTIFIER = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)?$/;
 
 export function loadDeclaredFixtures(configPath: string): FixtureLoadResult {
   if (!fs.existsSync(configPath)) return { fixtures: {}, diagnostics: [] };

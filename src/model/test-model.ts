@@ -112,6 +112,11 @@ export interface ModuleMockModel {
     name: string;
     kind: 'fn' | 'async-fn' | 'hook';
     defaultReturnExpression?: string;
+    /**
+     * The export is an object: keep the real one and replace only these methods with
+     * `vi.fn()` (`authProvider: { ...actual.authProvider, forgotPassword: vi.fn() }`).
+     */
+    methods?: string[];
   }>;
   /** The module's default export, mocked and imported under the component's local name. */
   defaultExport?: {

@@ -53,7 +53,9 @@ export function analyzePageHooks(
           ? withCalledFields(declared[key], usage)
           : resultOf(hook, call!, usage);
       if (binding.resultFixture.unavailable) {
-        binding.resultFixture.unavailable += ` Declare its result in ruckus.json "fixtures" under "${hook.localName}", or ${nextStep}.`;
+        binding.resultFixture.unavailable += binding.resultFixture.needsRealObject
+          ? ` A ruckus.json fixture cannot stand in for it either (fixtures are plain JSON); ${nextStep}, where the hook runs for real.`
+          : ` Declare its result in ruckus.json "fixtures" under "${hook.localName}", or ${nextStep}.`;
       }
     }
     bindings.push(binding);

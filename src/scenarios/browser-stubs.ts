@@ -10,11 +10,25 @@ import { isDeclaredPackage, resolveWithin, type ModuleReach } from '../analyzer/
  * with ResizeObserver), crashes on render. The test then installs an inert stub when the
  * environment has none. The stub never fires, so layout-driven UI keeps its initial state.
  */
-const STUBS: Array<{ api: string; statement: string; packages?: RegExp }> = [
+/** `packagesOnly`: needed for the package, not for a `new X()` in the project's code. */
+const STUBS: Array<{ api: string; statement: string; packages?: RegExp; packagesOnly?: boolean; unfollowedModule?: RegExp }> = [
   {
     api: 'ResizeObserver',
     statement: '(globalThis as any).ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };',
     packages: /^(?:radix-ui|@radix-ui\/|cmdk$|vaul$|@floating-ui\/|recharts$|@tanstack\/react-virtual$|input-otp$|embla-carousel)/,
+  },
+  {
+    // vaul's drawer reads the computed `transform` when a press ends; a browser reports
+    // "none", jsdom an empty string, which vaul then calls .match() on
+    api: 'computed transform',
+    statement:
+      "if (!(window.getComputedStyle as any).ruckusTransform) { const computed = window.getComputedStyle; window.getComputedStyle = Object.assign((el: Element, pseudo?: string | null) => { const style = computed.call(window, el, pseudo); if (!style.transform) Object.defineProperty(style, 'transform', { value: 'none', configurable: true }); return style; }, { ruckusTransform: true }) as unknown as typeof window.getComputedStyle; }",
+    packages: /^vaul$/,
+    packagesOnly: true,
+    // Intermediate does not follow `@/components/ui/drawer`: shadcn/ui's name for its vaul
+    // drawer. The stub only turns an empty computed transform into "none", so a wrong guess
+    // changes nothing.
+    unfollowedModule: /(^|\/)drawer$/i,
   },
   {
     api: 'IntersectionObserver',
@@ -34,6 +48,8 @@ const MAX_FILES = 40;
 export function browserApiStubs(component: ComponentModel, reach: ModuleReach): SetupModel[] {
   const constructed = new Set<string>();
   const packages = new Set<string>();
+  /** Project imports this mode may not follow (aliases in Intermediate). */
+  const unfollowed = new Set<string>();
   const seen = new Set<string>();
   const queue = [component.sourcePath];
   while (queue.length > 0 && seen.size < MAX_FILES) {
@@ -64,10 +80,15 @@ export function browserApiStubs(component: ComponentModel, reach: ModuleReach): 
         if (/\.[cm]?[jt]sx?$/.test(local) && !/\.d\.ts$/.test(local)) queue.push(local);
       } else if (!specifier.startsWith('.') && isDeclaredPackage(specifier, file)) {
         packages.add(specifier);
+      } else if (reach !== 'project') {
+        unfollowed.add(specifier);
       }
     }
   }
   return STUBS.filter(
-    ({ api, packages: users }) => constructed.has(api) || (users && [...packages].some((p) => users.test(p)))
+    ({ api, packages: users, packagesOnly, unfollowedModule }) =>
+      (!packagesOnly && constructed.has(api)) ||
+      (users && [...packages].some((p) => users.test(p))) ||
+      (unfollowedModule && [...unfollowed].some((m) => unfollowedModule.test(m)))
   ).map(({ api, statement }) => ({ statement: `${statement} // jsdom has no ${api}` }));
 }

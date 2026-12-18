@@ -17,6 +17,7 @@ import {
   collectItemDisplayFields,
   extractBoundExpression,
   extractDirectText,
+  extractFullText,
   extractRootJsxTag,
   getExprAttr,
   getStringAttr,
@@ -25,6 +26,7 @@ import {
   inspectJsxBranch,
   linesOf,
   mapTagToRole,
+  translatedKey,
   type ComponentFunction,
 } from './ast-utils.js';
 
@@ -192,8 +194,24 @@ export function analyzeJsxTree(
   const propNames = new Set(props.map((p) => p.name));
   const stateNames = new Set(state.map((s) => s.name));
   const hookBindings = options.hookBindings ?? [];
+  // `const { t } = useTranslation()`: tests mock i18n to return keys, so `{t('auth.title')}`
+  // is on screen as "auth.title"
+  const translate = new Set(hookBindings.filter((b) => b.kind === 'i18n').flatMap((b) => b.destructuredProps ?? []));
   const directText = (children: ts.NodeArray<ts.JsxChild>) =>
-    extractDirectText(children, options.ternaryFallbackText);
+    extractDirectText(children, options.ternaryFallbackText, translate);
+  /** A label's whole text (`Email<span>*</span>` is "Email*"), else its direct text. */
+  const labelText = (children: ts.NodeArray<ts.JsxChild>) => extractFullText(children, translate) ?? directText(children);
+  /** `placeholder="Email"` or `placeholder={t('auth.email')}` */
+  const textAttr = (attrs: ts.JsxAttributes, name: string): string | undefined => {
+    const literal = getStringAttr(attrs, name);
+    if (literal !== undefined) return literal;
+    for (const prop of attrs.properties) {
+      if (ts.isJsxAttribute(prop) && prop.name.getText() === name && prop.initializer && ts.isJsxExpression(prop.initializer)) {
+        return translatedKey(prop.initializer.expression, translate);
+      }
+    }
+    return undefined;
+  };
 
   if (!fnNode.body) return { elements, interactions, conditions, lists };
   const body = fnNode.body;
@@ -203,8 +221,8 @@ export function analyzeJsxTree(
   const collectLabels = (node: ts.Node): void => {
     if (ts.isJsxElement(node) && node.openingElement.tagName.getText() === 'label') {
       const forAttr = getStringAttr(node.openingElement.attributes, 'htmlFor');
-      const labelText = directText(node.children);
-      if (forAttr && labelText) labelByForId.set(forAttr, labelText);
+      const text = labelText(node.children);
+      if (forAttr && text) labelByForId.set(forAttr, text);
     }
     ts.forEachChild(node, collectLabels);
   };
@@ -273,6 +291,25 @@ export function analyzeJsxTree(
     }
   }
 
+  // Form libraries (shadcn/ui `Form*` over react-hook-form): `<FormField name render={…}>`
+  // renders its `render` output; `<FormLabel>` labels the element `<FormControl>` wraps
+  // directly (its id is set on that child, so a wrapper <div> is labelled, not the input).
+  const formItemLabels: Array<string | undefined> = [];
+  const fieldNames: string[] = [];
+  const findFormLabel = (node: ts.Node): string | undefined => {
+    let found: string | undefined;
+    const walk = (n: ts.Node): void => {
+      if (found !== undefined) return;
+      if (ts.isJsxElement(n) && /^FormLabel$/.test(n.openingElement.tagName.getText())) {
+        found = labelText(n.children) ?? '';
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(node);
+    return found || undefined;
+  };
+
   // Pass 2: elements, interactions, conditionals, lists, hook-driven UI
   const visit = (node: ts.Node, wrappingLabel?: string, outerVisibleWhen?: string): void => {
     if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
@@ -295,11 +332,12 @@ export function analyzeJsxTree(
       const children = ts.isJsxElement(node) ? node.children : undefined;
 
       const currentLabel =
-        tag === 'label' && children ? (directText(children) ?? wrappingLabel) : wrappingLabel;
+        tag === 'label' && children ? (labelText(children) ?? wrappingLabel) : wrappingLabel;
 
       const idAttr = getStringAttr(opening.attributes, 'id');
-      const ariaLabel = getStringAttr(opening.attributes, 'aria-label');
-      const placeholder = getStringAttr(opening.attributes, 'placeholder');
+      const ariaLabel = textAttr(opening.attributes, 'aria-label');
+      const placeholder = textAttr(opening.attributes, 'placeholder');
+      const fieldName = getStringAttr(opening.attributes, 'name') ?? fieldNames[fieldNames.length - 1];
       const inputType = getStringAttr(opening.attributes, 'type');
       const resolvedLabel =
         ariaLabel ?? (idAttr ? labelByForId.get(idAttr) : undefined) ?? wrappingLabel;
@@ -344,6 +382,16 @@ export function analyzeJsxTree(
         rootOfBound && (hookBoundLocals.has(rootOfBound) || listItem?.itemVar === rootOfBound)
       );
 
+      // `{loading ? t('common.loading') : t('submit')}`: the text shown while the condition holds
+      let textWhen: { condition: string; text?: string } | undefined;
+      if (options.ternaryFallbackText && sole && ts.isJsxExpression(sole) && sole.expression && ts.isConditionalExpression(sole.expression)) {
+        const { condition, whenTrue } = sole.expression;
+        textWhen = {
+          condition: condition.getText(),
+          text: ts.isStringLiteral(whenTrue) ? whenTrue.text : translatedKey(whenTrue, translate),
+        };
+      }
+
       // Leaf <span>/<div> rendering a direct prop/state binding counts as text content
       const role =
         mapTagToRole(tag, inputType) ??
@@ -359,6 +407,7 @@ export function analyzeJsxTree(
           labelText: resolvedLabel,
           placeholder,
           inputType,
+          ...(fieldName && role !== 'button' && role !== 'heading' && role !== 'paragraph' && role !== 'form' ? { fieldName } : {}),
           boundProp,
           boundState,
           hasDisabledAttr: Boolean(disabledExpr || hasBooleanAttr(opening.attributes, 'disabled')),
@@ -366,6 +415,7 @@ export function analyzeJsxTree(
           disabledState,
           visibleWhen,
           ...(boundExpression ? { boundExpression } : {}),
+          ...(textWhen && textContent ? { textWhen } : {}),
           ...(meaningful.some((c) => ts.isJsxText(c)) && meaningful.some((c) => ts.isJsxExpression(c))
             ? { mixedText: true }
             : {}),
@@ -407,9 +457,33 @@ export function analyzeJsxTree(
         });
       }
 
-      if (children) {
-        for (const child of children) visit(child, currentLabel, visibleWhen);
+      // `<FormField name="email" render={({ field }) => (…)} />` renders its render output
+      const renderProp = /^(FormField|Controller)$/.test(tag) ? opening.attributes.properties.find(
+        (p): p is ts.JsxAttribute => ts.isJsxAttribute(p) && p.name.getText() === 'render'
+      ) : undefined;
+      const renderFn = renderProp?.initializer && ts.isJsxExpression(renderProp.initializer) ? renderProp.initializer.expression : undefined;
+      if (renderFn && (ts.isArrowFunction(renderFn) || ts.isFunctionExpression(renderFn))) {
+        const name = getStringAttr(opening.attributes, 'name');
+        if (name) fieldNames.push(name);
+        if (ts.isBlock(renderFn.body)) visitStatements(renderFn.body.statements, currentLabel, visibleWhen);
+        else visit(renderFn.body, currentLabel, visibleWhen);
+        if (name) fieldNames.pop();
       }
+
+      const formItem = /^FormItem$/.test(tag);
+      if (formItem) formItemLabels.push(children ? findFormLabel(node) : undefined);
+      if (children) {
+        const controlLabel = /^FormControl$/.test(tag) ? formItemLabels[formItemLabels.length - 1] : undefined;
+        for (const child of children) {
+          // only a control FormControl wraps directly gets the label's id; a wrapper <div>
+          // gets it instead, and the input inside is left unlabelled
+          const childOpening = ts.isJsxElement(child) ? child.openingElement : ts.isJsxSelfClosingElement(child) ? child : undefined;
+          const childRole = childOpening ? mapTagToRole(childOpening.tagName.getText(), getStringAttr(childOpening.attributes, 'type')) : undefined;
+          const labelled = controlLabel !== undefined && (childRole === 'textbox' || childRole === 'combobox' || childRole === 'checkbox');
+          visit(child, labelled ? controlLabel : currentLabel, visibleWhen);
+        }
+      }
+      if (formItem) formItemLabels.pop();
       if (overlayRoot) overlayOpen.pop();
       return;
     }

@@ -188,7 +188,7 @@ export function planAdvancedIntegrationScenarios(
           break;
         }
         for (const ref of integ.networkBoundaries) {
-          boundaryUses.push({ ref, trigger: binding.kind === 'mutation' ? 'submit' : 'mount' });
+          boundaryUses.push({ ref, trigger: ref.trigger ?? (binding.kind === 'mutation' ? 'submit' : 'mount') });
         }
         break;
       }
@@ -273,7 +273,7 @@ export function planAdvancedIntegrationScenarios(
         continue;
       }
       for (const ref of integ.networkBoundaries) {
-        boundaryUses.push({ ref, trigger: child.kind === 'mutation' ? 'submit' : 'mount' });
+        boundaryUses.push({ ref, trigger: ref.trigger ?? (child.kind === 'mutation' ? 'submit' : 'mount') });
       }
     } else if ((child.kind === 'store' || child.kind === 'session') && integ?.moduleKind === 'zustand-store') {
       if (integ.storeResetExport && integ.moduleFile) {
@@ -312,13 +312,25 @@ export function planAdvancedIntegrationScenarios(
   }
   for (const [moduleFile, uses] of byModule.entries()) {
     const modulePath = resolveComponentImportPath(testFilePath, moduleFile);
+    // `authProvider.forgotPassword`: the object stays real, only its request methods are mocked
+    const namedExports: ModuleMockModel['namedExports'] = [];
+    for (const use of uses) {
+      const { objectExport, member, exportName } = use.ref;
+      if (!objectExport || !member) {
+        namedExports.push({ name: exportName, kind: 'async-fn' });
+        continue;
+      }
+      const object = namedExports.find((e) => e.name === objectExport);
+      if (object) object.methods = [...(object.methods ?? []), member];
+      else namedExports.push({ name: objectExport, kind: 'async-fn', methods: [member] });
+    }
     moduleMocks.push({
       modulePath,
       partial: true,
       reason: `Network boundary: ${uses.map((u) => u.ref.evidence).join('; ')}`,
-      namedExports: uses.map((u) => ({ name: u.ref.exportName, kind: 'async-fn' as const })),
+      namedExports,
     });
-    imports.push({ from: modulePath, named: uses.map((u) => u.ref.exportName) });
+    imports.push({ from: modulePath, named: namedExports.map((e) => e.name) });
     for (const use of uses) {
       setup.unshift({ statement: `vi.mocked(${use.ref.exportName}).mockReset();` });
     }
@@ -372,7 +384,9 @@ export function planAdvancedIntegrationScenarios(
 
   const ctx: IntegrationDataContext = { view, props: base.props, scenarios, skipped, scenario, pendingMountRequests };
   for (const binding of bindings) {
-    const refs = binding.integration?.networkBoundaries ?? [];
+    const all = binding.integration?.networkBoundaries ?? [];
+    // a hook that loads with useQuery and submits with useMutation: each scenario uses its own request
+    const refs = all.filter((r) => (r.trigger ?? (binding.kind === 'mutation' ? 'submit' : 'mount')) === (binding.kind === 'mutation' ? 'submit' : 'mount'));
     if (refs.length === 0) continue;
     if (binding.kind === 'mutation') {
       addMutationScenarios(ctx, binding, refs);

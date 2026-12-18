@@ -70,9 +70,19 @@ export class TypeFixtures {
     const checker = this.checker();
     const sf = this.sourceFile(moduleFile);
     if (!checker || !sf) return { unavailable: this.failed ?? `${path.basename(moduleFile)} is not part of the program.` };
-    const decl = findExported(sf, exportName);
-    if (!decl) return { unavailable: `"${exportName}" is not declared in ${path.basename(moduleFile)}.` };
-    const signature = checker.getTypeAtLocation(decl).getCallSignatures()[0];
+    // `authProvider.forgotPassword`: a method of an exported object
+    const [objectName, member] = exportName.split('.') as [string, string | undefined];
+    const decl = findExported(sf, objectName);
+    if (!decl) return { unavailable: `"${objectName}" is not declared in ${path.basename(moduleFile)}.` };
+    // the declared type (`authProvider: CustomAuthProvider`), not the literal's inferred one
+    const typed = ts.isVariableDeclaration(decl.parent) && decl.parent.type ? decl.parent.name : decl;
+    let fnType = checker.getTypeAtLocation(member ? typed : decl);
+    if (member) {
+      const prop = fnType.getProperty(member);
+      if (!prop) return { unavailable: `"${objectName}" has no method "${member}".` };
+      fnType = checker.getTypeOfSymbolAtLocation(prop, decl);
+    }
+    const signature = fnType.getCallSignatures()[0];
     if (!signature) return { unavailable: `"${exportName}" is not a function.` };
     const resolved = checker.getAwaitedType(signature.getReturnType()) ?? signature.getReturnType();
     return this.fromType(checker, resolved, `what ${exportName} resolves to`, constraints);
@@ -111,7 +121,7 @@ export class TypeFixtures {
       if (untyped && usage.wholeUse === 'value') return { value: null, source: 'type' };
       if (untyped) return { unavailable: `the type of ${label} resolves to \`${checker.typeToString(type)}\`, and the component reads into the whole result.` };
       const built = builder.build(type, usage.name ?? '', 0, []);
-      if ('fail' in built) return { unavailable: `in the type of ${label}, ${built.fail}` };
+      if ('fail' in built) return { unavailable: `in the type of ${label}, ${built.fail}`, ...(built.live ? { needsRealObject: true } : {}) };
       return { value: 'omit' in built ? undefined : built.value, source: 'type' };
     }
 
@@ -128,7 +138,7 @@ export class TypeFixtures {
         continue;
       }
       const built = builder.build(propType, field, 1, []);
-      if ('fail' in built) return { unavailable: `"${field}" in ${label}: ${built.fail}` };
+      if ('fail' in built) return { unavailable: `"${field}" in ${label}: ${built.fail}`, ...(built.live ? { needsRealObject: true } : {}) };
       if (!('omit' in built)) result[field] = built.value;
     }
     return { value: result, source: 'type' };
@@ -303,7 +313,8 @@ export function sampleString(field: string): string {
   return `Test ${name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()}`;
 }
 
-type Built = { value: unknown } | { fail: string } | { omit: true };
+/** `live`: the failure is a package object with behavior, which no JSON value can stand in for. */
+type Built = { value: unknown } | { fail: string; live?: true } | { omit: true };
 
 /** How the component uses a hook's result: which fields, and whether it calls or reads into them. */
 export interface HookResultUsage {
@@ -472,7 +483,7 @@ class ValueBuilder {
     // A package object with behavior (a form, a mutation, a DOM node) cannot be faked by a
     // sample: its methods would be vi.fn() returning undefined. Data-only shapes are fine.
     if (this.options.resting && type.getCallSignatures().length === 0 && fromPackage(type) && hasMethods(checker, type)) {
-      return { fail: `\`${shortTypeName(checker, type)}\` is an object from a package, which a sample value cannot stand in for.` };
+      return { fail: `\`${shortTypeName(checker, type)}\` is an object from a package, which a sample value cannot stand in for.`, live: true };
     }
     if (recursive) {
       if (optional) return { omit: true };
@@ -495,7 +506,7 @@ class ValueBuilder {
       const built = this.build(propType, key, depth + 1, sub, isOptional);
       if ('fail' in built) {
         this.path.pop();
-        return { fail: `field "${key}": ${built.fail}` };
+        return { fail: `field "${key}": ${built.fail}`, ...(built.live ? { live: true as const } : {}) };
       }
       if ('omit' in built) continue;
       result[key] = built.value;

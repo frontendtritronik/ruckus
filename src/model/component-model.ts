@@ -48,6 +48,13 @@ export interface ElementModel {
   labelText?: string;
   placeholder?: string;
   inputType?: string;
+  /** The form field it edits (`name="email"`, or the `name` of its `<FormField>`/`<Controller>`). */
+  fieldName?: string;
+  /**
+   * `{loading ? 'Saving' : 'Save'}`: `textContent` is the idle text; this is the condition
+   * and the text shown while it holds (undefined when that text is not fixed).
+   */
+  textWhen?: { condition: string; text?: string };
   boundProp?: string;
   boundState?: string;
   hasDisabledAttr?: boolean;
@@ -186,6 +193,13 @@ export interface ProviderBoundElementModel {
   /** File that renders it (the target, or a child component). */
   file: string;
   lines?: SourceLines;
+  /**
+   * A hook (`useLogin`) called by a project hook the component runs (`useLoginPage`), with
+   * the chain of hooks that leads to it. Only integration tests run it for real.
+   */
+  hookChain?: string[];
+  /** A project hook reading React Context that throws outside its provider (`useProfile`). */
+  throwsOutsideProvider?: boolean;
 }
 
 /** A hook called by a child component that the target renders (directly or further down). */
@@ -344,7 +358,13 @@ export interface HookBindingModel {
 }
 
 export interface NetworkBoundaryModel {
+  /** `fetchUsers`, or `authProvider.forgotPassword` for a method of an exported object. */
   exportName: string;
+  /** A method of an exported object: the export (`authProvider`) and the method (`forgotPassword`). */
+  objectExport?: string;
+  member?: string;
+  /** From a useMutation (sent on submit) or a query (sent on mount). */
+  trigger?: 'mount' | 'submit';
   moduleFile: string; // absolute path
   evidence: string;
   /** What the request function resolves to (integration success scenarios). */
@@ -363,6 +383,11 @@ export interface FixtureModel {
   unavailable?: string;
   /** The value can never be null/undefined (a transformed result is still truthy). */
   nonNullable?: boolean;
+  /**
+   * No value can stand in: part of it is a package object with behavior (a react-hook-form
+   * form, a mutation), so a ruckus.json fixture, which is plain JSON, cannot either.
+   */
+  needsRealObject?: boolean;
 }
 
 /** A condition on data a callback receives: `data.kind === 'authenticated'`, `data.user`. */

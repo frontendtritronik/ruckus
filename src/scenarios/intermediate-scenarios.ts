@@ -639,7 +639,18 @@ function addButtonScenarios(
       skipped.push({ title, reason: hiddenReason(button.visibleWhen) });
       continue;
     }
-    const buttonName = button.textContent ?? button.labelText;
+    // `{loading ? 'Saving…' : 'Save'}` with `disabled={loading}`: while disabled the button
+    // shows its busy text
+    const textWhen = button.textWhen;
+    const busy = textWhen && new RegExp(`\\b${button.disabledProp}\\b`).test(textWhen.condition);
+    if (busy && (textWhen.condition.trim() !== button.disabledProp || !textWhen.text)) {
+      skipped.push({
+        title,
+        reason: `the button's text changes with \`${textWhen.condition}\`, and what it shows while ${button.disabledProp} is true is not a fixed text.`,
+      });
+      continue;
+    }
+    const buttonName = busy ? textWhen.text : (button.textContent ?? button.labelText);
     if (!buttonName) {
       skipped.push({ title, reason: 'the button has no fixed text or label (none, or text that depends on a condition or value) to find it by.' });
       continue;

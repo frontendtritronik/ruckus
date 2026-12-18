@@ -83,12 +83,26 @@ export function hasBooleanAttr(attrs: ts.JsxAttributes, name: string): boolean {
 }
 
 /**
+ * `t('auth.title')` where `t` is a translate function: the key, which is what the test sees
+ * (the i18n mock returns keys). Undefined for anything else.
+ */
+export function translatedKey(expr: ts.Expression | undefined, translate?: ReadonlySet<string>): string | undefined {
+  if (!expr || !translate || translate.size === 0) return undefined;
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  if (!ts.isCallExpression(expr) || !ts.isIdentifier(expr.expression) || !translate.has(expr.expression.text)) return undefined;
+  const key = expr.arguments[0];
+  return key && (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) && key.text ? key.text : undefined;
+}
+
+/**
  * Joined static JSX text of direct children. With `ternaryFallback`, a child like
  * `{isPending ? 'Signing in...' : 'Sign In'}` contributes its idle (false-branch) label.
+ * With `translate` (the component's `t` functions), `{t('auth.title')}` contributes its key.
  */
 export function extractDirectText(
   children: ts.NodeArray<ts.JsxChild>,
-  ternaryFallback = false
+  ternaryFallback = false,
+  translate?: ReadonlySet<string>
 ): string | undefined {
   const parts: string[] = [];
   for (const child of children) {
@@ -96,17 +110,54 @@ export function extractDirectText(
       // JSX joins text lines with a single space, as the DOM (and Testing Library) sees it
       const trimmed = child.getText().trim().replace(/\s*\n\s*/g, ' ');
       if (trimmed) parts.push(trimmed);
-    } else if (
-      ternaryFallback &&
-      ts.isJsxExpression(child) &&
-      child.expression &&
-      ts.isConditionalExpression(child.expression) &&
-      ts.isStringLiteral(child.expression.whenFalse)
-    ) {
-      parts.push(child.expression.whenFalse.text);
+    } else if (ts.isJsxExpression(child) && child.expression) {
+      const key = translatedKey(child.expression, translate);
+      if (key) {
+        parts.push(key);
+        continue;
+      }
+      if (!ternaryFallback || !ts.isConditionalExpression(child.expression)) continue;
+      const idle = child.expression.whenFalse;
+      if (ts.isStringLiteral(idle)) parts.push(idle.text);
+      else if (translatedKey(idle, translate)) parts.push(translatedKey(idle, translate)!);
     }
   }
   return parts.length > 0 ? parts.join(' ') : undefined;
+}
+
+/**
+ * The whole text of an element as the DOM has it, nested elements included
+ * (`<label>{t('email')}<span>*</span></label>` → "email*"). Undefined when any part is
+ * dynamic.
+ */
+export function extractFullText(children: ts.NodeArray<ts.JsxChild>, translate?: ReadonlySet<string>): string | undefined {
+  let text = '';
+  for (const child of children) {
+    if (ts.isJsxText(child)) {
+      const raw = child.getText();
+      // JSX drops whitespace-only lines and trims lines around line breaks
+      text += raw.includes('\n')
+        ? raw.split('\n').map((l) => l.trim()).filter(Boolean).join(' ')
+        : raw;
+    } else if (ts.isJsxExpression(child)) {
+      if (!child.expression) continue;
+      const e = child.expression;
+      if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) text += e.text;
+      else if (translatedKey(e, translate)) text += translatedKey(e, translate);
+      else return undefined;
+    } else if (ts.isJsxElement(child)) {
+      const inner = extractFullText(child.children, translate);
+      if (inner === undefined) return undefined;
+      text += inner;
+    } else if (ts.isJsxFragment(child)) {
+      const inner = extractFullText(child.children, translate);
+      if (inner === undefined) return undefined;
+      text += inner;
+    }
+    // self-closing elements (icons) add no text
+  }
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  return normalized || undefined;
 }
 
 /** First `{ident}` or `{obj.field}` child expression. */

@@ -226,16 +226,32 @@ function renderModuleMock(mock: ModuleMockModel): string[] {
     lines.push(`// ${mock.reason}`);
   }
 
+  const mod = singleQuote(mock.modulePath);
+  const keepsObject = mock.partial && mock.namedExports.some((exp) => exp.methods);
   const exportLines = mock.namedExports.map((exp) => {
+    if (exp.methods && mock.partial) {
+      const methods = exp.methods.map((m) => `${m}: vi.fn()`).join(', ');
+      return `    ${exp.name}: { ...actual.${exp.name}, ${methods} },`;
+    }
     const fnInit = exp.defaultReturnExpression
       ? `vi.fn(() => (${exp.defaultReturnExpression}))`
       : 'vi.fn()';
-    return `  ${exp.name}: ${fnInit},`;
+    return `${keepsObject ? '    ' : '  '}${exp.name}: ${fnInit},`;
   });
-  if (mock.defaultExport) exportLines.push('  default: vi.fn(),');
+  if (mock.defaultExport) exportLines.push(`${keepsObject ? '    ' : '  '}default: vi.fn(),`);
 
+  if (keepsObject) {
+    // an exported object keeps its real members; only its request methods are replaced
+    lines.push(`vi.mock(${mod}, async (importOriginal) => {`);
+    lines.push(`  const actual = await importOriginal<typeof import(${mod})>();`);
+    lines.push('  return {');
+    lines.push('    ...actual,');
+    lines.push(...exportLines);
+    lines.push('  };');
+    lines.push('});');
+    return lines;
+  }
   if (mock.partial) {
-    const mod = singleQuote(mock.modulePath);
     lines.push(`vi.mock(${mod}, async (importOriginal) => ({`);
     lines.push(`  ...(await importOriginal<typeof import(${mod})>()),`);
   } else {

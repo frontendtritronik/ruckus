@@ -136,7 +136,8 @@ export function addMutationDataScenario(
   binding: HookBindingModel,
   actions: UserActionModel[]
 ): void {
-  const refs = binding.integration?.networkBoundaries ?? [];
+  // the request the submit sends (a hook may also load something with useQuery)
+  const refs = (binding.integration?.networkBoundaries ?? []).filter((r) => r.trigger !== 'mount');
   const title = `${binding.hookName} success state`;
   const ref = refs[0];
   if (!ref || refs.length !== 1) return;
@@ -150,7 +151,18 @@ export function addMutationDataScenario(
   const navigates = (ctx.view.navigations ?? []).some((n) => n.afterMutation?.hookName === binding.hookName);
   if (shown.length === 0) {
     if (!navigates) {
-      ctx.skipped.push({ title, reason: 'nothing on screen changes when it succeeds.' });
+      // `{isSuccess ? <SentLinkMessage/> : <form/>}`: the screen does change, but not to text
+      // ruckus can name
+      const fields = [binding.assignedVar, ...(binding.destructuredProps ?? [])].filter((f): f is string => Boolean(f));
+      const drives = fields.find((f) =>
+        ctx.view.elements.some((el) => el.visibleWhen && new RegExp(`\\b${f}\\b`).test(el.visibleWhen))
+      );
+      ctx.skipped.push({
+        title,
+        reason: drives
+          ? `what it shows when it succeeds (through "${drives}") has no fixed text to check, such as a child component or text built at runtime.`
+          : 'nothing on screen changes when it succeeds.',
+      });
     }
     return;
   }

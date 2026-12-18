@@ -237,7 +237,7 @@ These are handled without any configuration:
 
 | Package | Hooks | `--type unit` | `--type integration` |
 |---|---|---|---|
-| `@tanstack/react-query` | `useQuery`, `useMutation`, custom hooks that wrap them, `useQueryClient` | Hook mocked with a default result | Real `QueryClient` (`retry: false`, new for every test). Only the API function behind `queryFn`/`mutationFn` is mocked. |
+| `@tanstack/react-query` | `useQuery`, `useMutation`, custom hooks that wrap them, `useQueryClient` | Hook mocked with a default result | Real `QueryClient` (`retry: false`, new for every test). Only the request function behind `queryFn`/`mutationFn` is mocked (see [The network boundary](#the-network-boundary-integration)). |
 | `@tanstack/react-router` | `useNavigate`, `useParams`, ... | Hook mocked | Real test router with memory history |
 | `react-router` / `react-router-dom` | `useNavigate`, `useLocation`, ... | Hook mocked at `/`: `useNavigate` → `vi.fn()`, `useLocation` → `{ pathname: '/', … }`, `useParams` → `{}`. A component that renders router components (`<Link>`, `<Routes>`, `<Navigate>`) is rendered inside a `<MemoryRouter>`. | Real `<MemoryRouter>` |
 | `zustand` | Store hooks | Hook mocked with defaults based on field names | Real store, reset with `setState(getInitialState(), true)` before each test |
@@ -259,6 +259,20 @@ A hook from any other package (Refine's `useLogout`, for example) gets a `PACKAG
 - **Unit:** it is mocked like a page hook (below), with a value built from its TypeScript return type, and the rest of the package stays real. If no safe value can be built (no types, or a field is an object with methods), it runs unmocked.
 - **Integration:** it runs for real. If it needs a provider, declare the package as described below.
 
+#### The network boundary (integration)
+Integration tests mock only the function that sends the request. It is the call awaited in `queryFn`/`mutationFn` (or returned by a one-line arrow), imported from a project file:
+- an exported function: `mutationFn: (c) => loginWithCredentials(c)` mocks `loginWithCredentials`;
+- a method of an exported object: `await authProvider.forgotPassword(values.email)` mocks only `forgotPassword`. The rest of `authProvider` stays real:
+  ```ts
+  vi.mock('../../../../providers/authProvider', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../../../providers/authProvider')>();
+    return { ...actual, authProvider: { ...actual.authProvider, forgotPassword: vi.fn() } };
+  });
+  ```
+- A hook that loads with `useQuery` and submits with `useMutation` keeps the two apart: the submit scenario waits for the mutation's request, and the query's request stays pending.
+- A response value for a success scenario is built from the method's declared type (`authProvider: CustomAuthProvider`). To declare one in [`fixtures`](#test-data-fixtures), use the name the test uses, e.g. `"authProvider.forgotPassword"`.
+- Calls on something that is not imported (`await response.json()`) are not requests. If nothing in `queryFn`/`mutationFn` can be mocked, the file is refused with `INTEGRATION_NETWORK_BOUNDARY_UNRESOLVED`.
+
 #### Page hooks (your own view-model hooks)
 Many pages get everything from one project hook, e.g. `const { theme, loading, goToLogin } = useExpiredLink()`. Such a hook is not a query, store or Context hook, and it often calls router or Refine hooks inside. In `--mode intermediate` and in `--mode advanced --type unit`, it is mocked:
 - **Value, `--mode advanced`:** built from the hook's TypeScript return type, at the call in the component (so generics such as `useDebounce(search)` resolve to `string`, and barrel imports like `@/hooks` work).
@@ -274,8 +288,15 @@ Many pages get everything from one project hook, e.g. `const { theme, loading, g
 - **Visibility:** these values decide what is on screen. With `isSuccess: false`, the heading under `!isSuccess` is asserted.
 - **Click scenarios:** a visible, enabled button whose `onClick` is a hook function gets a test, e.g. `calls goToLogin from useExpiredLink when "Log In" is clicked`. It overrides the function with a `vi.fn()`, clicks the button, and asserts one call.
 - **A hook that calls `useQuery`/`useMutation` but returns its own object** (`return { form, handleSubmit }`) is a page hook in unit tests too. Integration still mocks its request at the network boundary.
-- **Refusal:** if a field the component reads is a package object with methods (react-hook-form's `UseFormReturn`, a mutation result), a sample value would only be a set of methods returning `undefined`. The file is not generated, and you get `HOOK_RESULT_NOT_MOCKABLE` with the reason. Fix it by declaring the hook's result in `"fixtures"` under the hook name, or use `--mode advanced --type integration` (from `--mode intermediate`: `--mode advanced`).
-- In `--mode advanced` the generator also prints `LOCAL_HOOK_NOT_CLASSIFIED` for such a hook. In integration tests the hook runs for real, so if it needs a provider, declare it in `"testProviders"`.
+- **Refusal:** if no safe value can be built for a field the component reads, the file is not generated, and you get `HOOK_RESULT_NOT_MOCKABLE` with the reason.
+  - When the field is a package object with methods (react-hook-form's `UseFormReturn`, a mutation result, e.g. a page that does `<Form {...form}>`), a sample would only be a set of methods returning `undefined`, and a `"fixtures"` value can't stand in either, because fixtures are plain JSON. Use `--mode advanced --type integration`, where the hook runs for real.
+  - Otherwise, declare the hook's result in `"fixtures"` under the hook name, or use `--mode advanced --type integration` (from `--mode intermediate`: `--mode advanced`).
+- In `--mode advanced` the generator also prints `LOCAL_HOOK_NOT_CLASSIFIED` for such a hook.
+- **Integration:** the hook runs for real, so the generator follows it, and the project hooks it calls, up to 6 levels deep and through re-exports (`export { useRoleForm } from './useRoleForm'`). This covers the target's page hooks and its children's. What it finds:
+  - a router hook (`useGo()` → `useNavigate()`) mounts the router; a TanStack Query hook mounts the query client;
+  - a package hook that needs a provider (`useLoginPage()` → `useLogin()` from `@refinedev/core`, see [Components that are refused](#components-that-are-refused)) refuses the file with `PROVIDER_NOT_DECLARED`, unless a `testProviders` entry's `wrap` renders that provider;
+  - a project hook that reads a React Context and throws without its provider (`useContext(ProfileContext)` with `createContext(undefined)` and `if (!ctx) throw …`) refuses the file with `PROVIDER_NOT_DECLARED`, unless a `testProviders` entry covers the hook's module. A context created with a default value (`createContext(initialState)`) never throws, so it is not refused.
+  - The message names the chain, e.g. `useUserSettingPage() → useProfile() (useUserSettingPage.ts:39) throws outside its React Context provider, and no ruckus.json "testProviders" entry covers "@/providers".` `--type unit` is not affected: it mocks the page hook, so nothing behind it runs.
 
 #### Child components
 Child components render inside the generated test too, so their hooks matter. In `--mode advanced`, the generator follows the project components the target renders, up to 4 levels deep and 40 files.
@@ -303,8 +324,19 @@ A scenario only targets elements that are rendered in that test.
   - Unit tests use the mocked hook values.
   - Integration tests assume queries are pending, mutations are idle, and stores hold their literal initial state.
   - Anything else is unknown and never assumed.
+- **Translated text:** with `const { t } = useTranslation()` from `react-i18next`, `{t('forgotPassword.title')}`, `placeholder={t('…')}` and `aria-label={t('…')}` count as the text `forgotPassword.title`, because the tests' i18n mock returns keys. So `<h2>{t('forgotPassword.title')}</h2>` gets a heading test. This does not apply when a `testProviders` entry for `react-i18next` renders real translations.
 - **Guard content becomes scenarios:** text returned by a guard on `isLoading`/`isPending` or `error`/`isError` is used for the loading and error scenarios.
 - **Content that needs loaded data:** it is not part of the default render. It is tested by the success scenario below, which supplies the data.
+
+#### Forms
+Form scenarios type into the fields and click the submit button (`type="submit"`).
+- **Finding a field:** by its label, else by its placeholder.
+  - `<label htmlFor="email">` with `id="email"`, or a `<label>` around the input. The whole label text counts: `<label>Email<span>*</span></label>` is found as `Email*`.
+  - **shadcn/ui `Form` (react-hook-form):** the output of `<FormField name="email" render={({ field }) => (…)} />` (and `<Controller render>`) is read. `<FormLabel>` labels the element `<FormControl>` wraps *directly*. If `<FormControl>` wraps a `<div>` around the `<Input>`, the label's `id` lands on the `<div>`, so the input is found by its placeholder instead.
+  - A field with neither a label nor a placeholder is not typed into.
+- **Typed values:** by `type` (`email` → `user@example.com`, `password` → `Password123!`, `number`, `tel`, `url`). With no `type`, by the field name (`<FormField name="email">`) or label: `email`, `password`, `phone`/`mobile`, `url`/`website`. Otherwise `Test <label>`. So a schema such as `z.string().email()` accepts the value.
+- **The submit button** is found by its idle text: `{isPending ? t('submitting') : t('submit')}` is `submit`.
+- **A button whose text changes while it is disabled:** with `disabled={loading}` and `{loading ? 'Saving…' : 'Save'}`, the `disables button when loading is true` test looks for `Saving…`. If that text is not fixed, the scenario is listed as not generated.
 
 #### Prop values
 Props get values that render:
@@ -321,7 +353,8 @@ Props get values that render:
 
 #### Browser APIs jsdom lacks
 If the component, a project file it imports, or a UI package it renders (Radix, `cmdk`, `vaul`, Floating UI, Recharts, …) uses `ResizeObserver`, the test installs an inert stub when none exists. The same applies to `IntersectionObserver` used directly. The stub never fires, so layout-driven UI keeps its initial state.
-- `--mode intermediate` follows relative imports only. If a child behind a path alias needs the stub, add it to your test setup file, or use `--mode advanced`.
+- **`vaul` drawers:** vaul reads an element's computed `transform` when a press ends (every `user.click` inside a drawer). A browser reports `none`; jsdom reports an empty string, and vaul throws `Cannot read properties of undefined (reading 'match')`, which Vitest counts as an unhandled error. When a component renders vaul, the test makes an empty computed `transform` read as `none`. Set values are kept.
+- `--mode intermediate` follows relative imports only. If a child behind a path alias needs a stub, add it to your test setup file, or use `--mode advanced`. One exception: an import Intermediate can't follow whose module is named `drawer` (`@/components/ui/drawer`, shadcn/ui's vaul drawer) gets the `transform` fix, since it changes nothing when the guess is wrong.
 
 #### Scenarios that need data
 In `--mode advanced`, some scenarios need data: a response from the server, or a result from a hook. The generator builds this data from your TypeScript types (see [Test data](#test-data-fixtures)). If it cannot build trustworthy data, the scenario is not generated. Instead, the test file ends with a comment saying why.
@@ -373,7 +406,7 @@ A component is treated as a part when:
 | `formik` | all except `Formik` and `withFormik` (e.g. `Field`, `Form`, `ErrorMessage`) | `<Formik>` |
 | `react-intl` | all except `IntlProvider` and `RawIntlProvider` (e.g. `FormattedMessage`) | `<IntlProvider>` |
 
-In `--mode advanced`, if the component or one of its children renders such a component, and no file above it in the render chain renders the provider, the file is refused with `PROVIDER_NOT_DECLARED`:
+In `--mode advanced`, if the component or one of its children renders such a component, and no file above it in the render chain renders the provider, the file is refused with `PROVIDER_NOT_DECLARED`. The same goes for a hook from these packages that a page hook calls (`useLoginPage()` → `useLogin()`), but only in integration, as described in [Page hooks](#page-hooks-your-own-view-model-hooks):
 - `--type unit` always refuses it, because unit tests do not render providers.
 - `--type integration` refuses it unless a `testProviders` entry for that package has a `wrap` that renders the provider, e.g. `"wrap": "<Refine dataProvider={dataProvider}>{children}</Refine>"`.
 
@@ -496,7 +529,7 @@ Without an entry, `--type integration` refuses this kind of component with `INTE
 ### Test data (`fixtures`)
 The success, empty, mutation-result, navigation and dependent-request scenarios need data. The generator gets it in this order:
 
-1. **Declared:** the `fixtures` section of `ruckus.json`, keyed by the API function or hook name. Declared values always win.
+1. **Declared:** the `fixtures` section of `ruckus.json`, keyed by the API function or hook name, or `object.method` for a method of an exported object (`authProvider.forgotPassword`). Declared values always win.
 2. **From types:** a value built from the TypeScript types.
    - For a hook: the type of its `select`, or else what its `queryFn`/`mutationFn` resolves to.
    - For an API function: what it resolves to.

@@ -24,6 +24,7 @@ import {
   analyzeHookModule,
   collectImportMap,
   parseModule,
+  findExportedDeclaration,
   findRequestFunctionNames,
   resolveRequestFunctions,
   type HookModuleAnalysis,
@@ -367,7 +368,7 @@ function attachFixtures(
         ? { unavailable: `the declared fixture for "${b.hookName}" does not satisfy ${condition}.` }
         : data;
 
-    const refs = b.integration?.networkBoundaries ?? [];
+    const refs = (b.integration?.networkBoundaries ?? []).filter((r) => r.trigger !== 'mount');
     if (refs.length !== 1) {
       after.response = { unavailable: `"${b.hookName}" does not call exactly one request function.` };
       continue;
@@ -423,6 +424,14 @@ function collectDescendants(
 
     const provided = new Set([...above, ...renderedProviders(root, imports)]);
     providerBound.push(...providerBoundElements(root, imports, file, provided));
+    // Project hooks run for real in integration: what they call needs its providers too
+    const chain = hookChainRequirements(root, imports, file, provided, testProviders);
+    for (const req of chain.requirements) {
+      if (!providerRequirements.some((r) => r.kind === req.kind && r.sourcePackage === req.sourcePackage)) providerRequirements.push(req);
+    }
+    for (const el of chain.bound) {
+      if (!providerBound.some((b) => b.tag === el.tag && b.file === el.file)) providerBound.push(el);
+    }
     for (const tag of renderedComponentTags(root)) {
       const imported = imports.get(tag);
       if (!imported || isAssetModule(imported.source)) continue;
@@ -495,6 +504,167 @@ function renderedProviders(root: ts.Node, imports: Map<string, ImportedBinding>)
   return [...renderedComponentTags(root)]
     .map((tag) => imports.get(tag)?.importedName)
     .filter((name): name is string => Boolean(name && providers.has(name)));
+}
+
+const MAX_HOOK_CHAIN_DEPTH = 6;
+
+/** The exported function `name` of `file`, through `export { x } from` and `export * from`. */
+function findExportedFollowingReexports(
+  file: string,
+  name: string,
+  depth = 0
+): { sf: ts.SourceFile; file: string; name: string; body: ts.Node } | undefined {
+  const sf = parseModule(file);
+  if (!sf || depth > 4) return undefined;
+  const decl = findExportedDeclaration(sf, name);
+  const body = decl?.body ?? decl?.initializer;
+  if (body) return { sf, file, name, body };
+  for (const stmt of sf.statements) {
+    if (!ts.isExportDeclaration(stmt) || !stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    let target: string | undefined;
+    if (!stmt.exportClause) target = name; // export * from './x'
+    else if (ts.isNamedExports(stmt.exportClause)) {
+      const el = stmt.exportClause.elements.find((e) => e.name.text === name);
+      if (el) target = el.propertyName?.text ?? el.name.text;
+    }
+    if (!target) continue;
+    const next = resolveLocalModule(stmt.moduleSpecifier.text, file);
+    const found = next ? findExportedFollowingReexports(next, target, depth + 1) : undefined;
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
+ * `useContext(X)` and a `throw` in the same hook, where X has no default value
+ * (`createContext<T | undefined>(undefined)`): it refuses to run outside X's provider. A
+ * context created with a default (`createContext(initialState)`) never reaches the throw.
+ */
+function readsContextAndThrows(body: ts.Node, sf: ts.SourceFile, file: string): boolean {
+  const contexts: ts.Expression[] = [];
+  let throws = false;
+  const walk = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && /^(React\.)?(useContext|use)$/.test(node.expression.getText()) && node.arguments[0]) {
+      contexts.push(node.arguments[0]);
+    }
+    if (ts.isThrowStatement(node)) throws = true;
+    ts.forEachChild(node, walk);
+  };
+  walk(body);
+  if (!throws || contexts.length === 0) return false;
+  return contexts.some((ctx) => !contextHasDefault(ctx, sf, file));
+}
+
+/** Whether the context `expr` names was created with a value (`createContext(initialState)`). */
+function contextHasDefault(expr: ts.Expression, sf: ts.SourceFile, file: string): boolean {
+  if (!ts.isIdentifier(expr)) return false;
+  const findIn = (source: ts.SourceFile, name: string): ts.CallExpression | undefined => {
+    for (const stmt of source.statements) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === name && decl.initializer && ts.isCallExpression(decl.initializer)) {
+          return /(^|\.)createContext$/.test(decl.initializer.expression.getText()) ? decl.initializer : undefined;
+        }
+      }
+    }
+    return undefined;
+  };
+  let created = findIn(sf, expr.text);
+  if (!created) {
+    const imported = collectImportMap(sf).get(expr.text);
+    const other = imported ? resolveLocalModule(imported.source, file) : undefined;
+    const otherSf = other ? parseModule(other) : undefined;
+    created = otherSf && imported ? findIn(otherSf, imported.importedName) : undefined;
+  }
+  const value = created?.arguments[0];
+  return Boolean(value && value.kind !== ts.SyntaxKind.NullKeyword && !(ts.isIdentifier(value) && value.text === 'undefined'));
+}
+
+/**
+ * Package hooks reached through the project hooks `root` calls (`useLoginPage()` →
+ * `useGo()` → `useNavigate()`), which integration tests run for real: a router or query
+ * client they need, and hooks that only work inside a provider (`useLogin` → `<Refine>`).
+ */
+function hookChainRequirements(
+  root: ts.Node,
+  imports: Map<string, ImportedBinding>,
+  file: string,
+  provided: Set<string>,
+  testProviders: TestProviderDefinition[]
+): { requirements: ProviderRequirementModel[]; bound: ProviderBoundElementModel[] } {
+  const requirements: ProviderRequirementModel[] = [];
+  const bound: ProviderBoundElementModel[] = [];
+  const seen = new Set<string>();
+
+  const follow = (scope: ts.Node, scopeImports: Map<string, ImportedBinding>, scopeFile: string, chain: string[]): void => {
+    const walk = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^use[A-Z0-9]/.test(node.expression.text)) {
+        const imported = scopeImports.get(node.expression.text);
+        if (imported) visitHook(node, imported, scopeFile, chain);
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(scope);
+  };
+
+  const visitHook = (call: ts.CallExpression, imported: ImportedBinding, scopeFile: string, chain: string[]): void => {
+    const { source, importedName } = imported;
+    if (chain.length === 0) return visitProjectHook(call, imported, scopeFile, chain); // the component's own calls are classified already
+    // a declared ruckus.json entry provides for it
+    const entry = matchTestProvider(source, scopeFile, testProviders);
+    if (entry && (!entry.hooks || entry.hooks.includes(importedName))) {
+      if (!requirements.some((r) => r.customProvider === entry)) {
+        requirements.push({ kind: 'custom', sourcePackage: entry.module, hooksUsed: [importedName], customProvider: entry });
+      }
+      return;
+    }
+    if (ROUTER_PACKAGES.has(source)) {
+      if (!requirements.some((r) => r.kind === 'router')) requirements.push({ kind: 'router', sourcePackage: source, hooksUsed: [importedName] });
+      return;
+    }
+    if (QUERY_PACKAGES.has(source)) {
+      if (!requirements.some((r) => r.kind === 'query-client')) requirements.push({ kind: 'query-client', sourcePackage: source, hooksUsed: [importedName] });
+      return;
+    }
+    const rule = PROVIDER_BOUND_PACKAGES.find((r) => r.source.test(source));
+    if (rule) {
+      if (!rule.except.has(importedName) && !provided.has(rule.provider) && !bound.some((b) => b.tag === importedName)) {
+        bound.push({ tag: importedName, source, provider: rule.provider, file: scopeFile, lines: linesOf(call), hookChain: chain });
+      }
+      return;
+    }
+    visitProjectHook(call, imported, scopeFile, chain);
+  };
+
+  const visitProjectHook = (call: ts.CallExpression, imported: ImportedBinding, scopeFile: string, chain: string[]): void => {
+    if (chain.length >= MAX_HOOK_CHAIN_DEPTH || imported.importedName === 'default') return;
+    const moduleFile = resolveLocalModule(imported.source, scopeFile);
+    if (!moduleFile) return;
+    const found = findExportedFollowingReexports(moduleFile, imported.importedName);
+    if (!found) return;
+    const key = `${found.file}#${found.name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    // `const ctx = useContext(ProfileContext); if (!ctx) throw …`: needs its provider above
+    if (chain.length > 0 && readsContextAndThrows(found.body, found.sf, found.file)) {
+      if (!bound.some((b) => b.tag === imported.importedName)) {
+        bound.push({
+          tag: imported.importedName,
+          source: imported.source,
+          provider: 'its React Context provider',
+          file: scopeFile,
+          lines: linesOf(call),
+          hookChain: chain,
+          throwsOutsideProvider: true,
+        });
+      }
+      return;
+    }
+    follow(found.body, collectImportMap(found.sf), found.file, [...chain, imported.importedName]);
+  };
+
+  follow(root, imports, file, []);
+  return { requirements, bound };
 }
 
 /**
@@ -823,7 +993,8 @@ function collectHookBindings(
               componentFile,
               callee
             );
-            binding.integration.networkBoundaries = boundaries;
+            const trigger = callee === 'useMutation' ? 'submit' : 'mount';
+            binding.integration.networkBoundaries = boundaries.map((b) => ({ ...b, trigger }));
             const flow = analyzeResultFlow(call);
             binding.integration.passthrough = flow.passthrough;
             binding.integration.transformedBy = flow.transformedBy;

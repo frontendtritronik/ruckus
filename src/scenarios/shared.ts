@@ -47,8 +47,16 @@ export function sampleInputValue(input: ElementModel, target: string): string {
       return '0123456789';
     case 'url':
       return 'https://example.com';
-    default:
+    default: {
+      // no type: go by the field it edits (`<FormField name="email">`) or its label, so a
+      // form schema (`z.string().email()`) accepts the value
+      const hint = `${input.fieldName ?? ''} ${target}`;
+      if (/e-?mail/i.test(hint)) return 'user@example.com';
+      if (/password/i.test(hint)) return 'Password123!';
+      if (/phone|mobile/i.test(hint)) return '0123456789';
+      if (/\burl\b|website/i.test(hint)) return 'https://example.com';
       return `Test ${target}`;
+    }
   }
 }
 
@@ -63,8 +71,26 @@ export function providerBoundRefusals(
 ): Diagnostic[] {
   const refusals: Diagnostic[] = [];
   for (const el of component.providerBoundElements ?? []) {
+    // a unit test mocks the hooks the component calls, so what they call does not run
+    if (el.hookChain && type === 'unit') continue;
     if (type === 'integration' && wraps.some((w) => new RegExp(`<${el.provider}\\b`).test(w))) continue;
     const where = `${el.file.split(/[\\/]/).pop()}${el.lines ? `:${el.lines.start}` : ''}`;
+    if (el.hookChain && el.throwsOutsideProvider) {
+      refusals.push({
+        code: 'PROVIDER_NOT_DECLARED',
+        severity: 'error',
+        message: `${[...el.hookChain, el.tag].join('() → ')}() (${where}) throws outside its React Context provider, and no ruckus.json "testProviders" entry covers "${el.source}". Declare one for "${el.source}" with a "wrap" that renders that provider, or use --type unit, which mocks ${el.hookChain[0]}().`,
+      });
+      continue;
+    }
+    if (el.hookChain) {
+      refusals.push({
+        code: 'PROVIDER_NOT_DECLARED',
+        severity: 'error',
+        message: `${el.hookChain.join('() → ')}() → ${el.tag}() from "${el.source}" (${where}) only works inside <${el.provider}>, and no ruckus.json "testProviders" entry renders it. Declare one for "${el.source}" with a "wrap" such as "<${el.provider} …>{children}</${el.provider}>", or use --type unit, which mocks ${el.hookChain[0]}().`,
+      });
+      continue;
+    }
     const fix =
       type === 'unit'
         ? `a unit test does not render it. Use --type integration with a ruckus.json "testProviders" entry for "${el.source}" whose "wrap" renders <${el.provider}>.`

@@ -9,7 +9,17 @@ import { UNKNOWN, literalValue } from './core/literal-value.js';
  * them (custom hooks, TanStack Query, stores) real.
  */
 export interface NetworkBoundaryRef {
+  /**
+   * How the test refers to the request function: an export (`fetchUsers`), or a method of an
+   * exported object (`authProvider.forgotPassword`).
+   */
   exportName: string;
+  /** For a method of an exported object: the export to import and mock (`authProvider`). */
+  objectExport?: string;
+  /** For a method of an exported object: the method (`forgotPassword`). */
+  member?: string;
+  /** From a useMutation (sent on submit) or a query (sent on mount). */
+  trigger?: 'mount' | 'submit';
   moduleFile: string; // absolute path of the module that exports the function
   evidence: string; // where/how it was detected
 }
@@ -202,6 +212,15 @@ export function collectImportMap(sourceFile: ts.SourceFile): Map<string, Importe
  * `return toModel(response)` are intentionally ignored.
  */
 export function findRequestFunctionNames(call: ts.CallExpression): string[] {
+  /** `fetchX(...)` gives "fetchX"; `api.fetchX(...)` gives "api.fetchX". */
+  const calleeName = (expr: ts.Expression): string | undefined => {
+    if (ts.isIdentifier(expr)) return expr.text;
+    if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression) && ts.isIdentifier(expr.name)) {
+      return `${expr.expression.text}.${expr.name.text}`;
+    }
+    return undefined;
+  };
+
   const options = call.arguments[0];
   if (!options || !ts.isObjectLiteralExpression(options)) return [];
 
@@ -221,8 +240,9 @@ export function findRequestFunctionNames(call: ts.CallExpression): string[] {
         // `toModel(await login(c))`: the awaited call is the request, not the transform around it
         const awaited: string[] = [];
         const findAwaited = (node: ts.Node): void => {
-          if (ts.isAwaitExpression(node) && ts.isCallExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
-            awaited.push(node.expression.expression.text);
+          if (ts.isAwaitExpression(node) && ts.isCallExpression(node.expression)) {
+            const name = calleeName(node.expression.expression);
+            if (name) awaited.push(name);
           }
           ts.forEachChild(node, findAwaited);
         };
@@ -230,19 +250,16 @@ export function findRequestFunctionNames(call: ts.CallExpression): string[] {
         if (body !== value.body) findAwaited(body);
         else findAwaited(value.body);
         if (awaited.length > 0) names.push(...awaited);
-        else if (ts.isCallExpression(body) && ts.isIdentifier(body.expression)) {
-          names.push(body.expression.text);
+        else if (ts.isCallExpression(body) && calleeName(body.expression)) {
+          names.push(calleeName(body.expression)!);
         }
         continue;
       }
 
       const walk = (node: ts.Node): void => {
-        if (
-          ts.isAwaitExpression(node) &&
-          ts.isCallExpression(node.expression) &&
-          ts.isIdentifier(node.expression.expression)
-        ) {
-          names.push(node.expression.expression.text);
+        if (ts.isAwaitExpression(node) && ts.isCallExpression(node.expression)) {
+          const name = calleeName(node.expression.expression);
+          if (name) names.push(name);
         }
         ts.forEachChild(node, walk);
       };
@@ -264,16 +281,21 @@ export function resolveRequestFunctions(
   const unresolved: string[] = [];
 
   for (const name of names) {
-    const imported = importMap.get(name);
+    // `authProvider.forgotPassword`: a method of an imported project object
+    const [local, member] = name.split('.') as [string, string | undefined];
+    const imported = importMap.get(local);
     const moduleFile = imported ? resolveLocalModule(imported.source, fromFile) : undefined;
     if (!imported || !moduleFile || imported.importedName === 'default') {
-      unresolved.push(name);
+      // a method of something that is not imported (`response.json()`) is not a request
+      if (!member || imported) unresolved.push(name);
       continue;
     }
+    const exportName = member ? `${imported.importedName}.${member}` : imported.importedName;
     boundaries.push({
-      exportName: imported.importedName,
+      exportName,
+      ...(member ? { objectExport: imported.importedName, member } : {}),
       moduleFile,
-      evidence: `${evidencePrefix} calls ${imported.importedName} from "${imported.source}"`,
+      evidence: `${evidencePrefix} calls ${exportName} from "${imported.source}"`,
     });
   }
 
@@ -287,7 +309,7 @@ function hasExportModifier(node: ts.Node): boolean {
   );
 }
 
-function findExportedDeclaration(
+export function findExportedDeclaration(
   sourceFile: ts.SourceFile,
   name: string
 ): { body?: ts.Node; initializer?: ts.Expression } | undefined {
@@ -425,13 +447,18 @@ export function analyzeHookModule(hookName: string, moduleFile: string): HookMod
 
   if (serverStateCalls.length > 0) {
     const importMap = collectImportMap(sourceFile);
-    const names = serverStateCalls.flatMap((c) => findRequestFunctionNames(c));
-    const { boundaries, unresolved } = resolveRequestFunctions(
-      names,
-      importMap,
-      moduleFile,
-      hookName
-    );
+    // each request keeps the call it belongs to: a hook may load with useQuery and submit
+    // with useMutation
+    const boundaries: NetworkBoundaryRef[] = [];
+    const unresolved: string[] = [];
+    for (const call of serverStateCalls) {
+      const found = resolveRequestFunctions(findRequestFunctionNames(call), importMap, moduleFile, hookName);
+      const trigger = call.expression.getText() === 'useMutation' ? 'submit' : 'mount';
+      for (const b of found.boundaries) {
+        if (!boundaries.some((x) => x.exportName === b.exportName)) boundaries.push({ ...b, trigger });
+      }
+      unresolved.push(...found.unresolved);
+    }
 
     let unresolvedReason: string | undefined;
     if (boundaries.length === 0) {
